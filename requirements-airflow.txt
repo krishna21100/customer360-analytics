@@ -1,0 +1,9 @@
+# Airflow requires its own isolated environment (conflicts with dbt's sqlparse<0.5 pin).
+# Install in a separate venv or use the official Docker image:
+#   docker pull apache/airflow:2.10.2
+#   docker run -p 8080:8080 apache/airflow:2.10.2 standalone
+#
+# To install manually in a separate venv:
+#   python3 -m venv .venv-airflow
+#   .venv-airflow/bin/pip install apache-airflow==2.10.2
+apache-airflow==2.10.2

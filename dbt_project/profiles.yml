@@ -1,0 +1,64 @@
+customer360:
+  target: dev
+  outputs:
+
+    # -----------------------------------------------------------------------
+    # LOCAL — DuckDB (default, no AWS required)
+    # -----------------------------------------------------------------------
+    dev:
+      type: duckdb
+      # PROJECT_ROOT must be set before running dbt.
+      # Makefile sets it automatically; for manual runs: export PROJECT_ROOT=$(pwd)
+      path: "{{ env_var('PROJECT_ROOT') }}/warehouse/customer360.duckdb"
+      threads: 4
+
+    # -----------------------------------------------------------------------
+    # AWS OPTION A — Amazon Redshift Serverless
+    # -----------------------------------------------------------------------
+    # Prerequisites:
+    #   pip install -r requirements-aws.txt
+    #
+    # Required env vars:
+    #   REDSHIFT_HOST      — workgroup endpoint, e.g.
+    #                        <workgroup>.<account>.us-east-1.redshift-serverless.amazonaws.com
+    #   REDSHIFT_USER      — IAM-capable DB user (or "awsuser" for default admin)
+    #   REDSHIFT_PASSWORD  — password for REDSHIFT_USER
+    #   REDSHIFT_DBNAME    — database name (default: dev)
+    #
+    # Switch target:  dbt run --target redshift_serverless --profiles-dir .
+    # -----------------------------------------------------------------------
+    redshift_serverless:
+      type: redshift
+      host: "{{ env_var('REDSHIFT_HOST') }}"
+      port: 5439
+      user: "{{ env_var('REDSHIFT_USER') }}"
+      password: "{{ env_var('REDSHIFT_PASSWORD') }}"
+      dbname: "{{ env_var('REDSHIFT_DBNAME', 'dev') }}"
+      schema: customer360
+      threads: 4
+      connect_timeout: 30
+      # Redshift Serverless has no cluster — omit cluster_id.
+      # IAM authentication is also supported; see dbt-redshift docs.
+
+    # -----------------------------------------------------------------------
+    # AWS OPTION B — Amazon Athena (query S3 Parquet directly via Glue Catalog)
+    # -----------------------------------------------------------------------
+    # Cheaper than Redshift for intermittent / low-volume workloads.
+    # Views are Athena-native; tables are written as Parquet on S3.
+    #
+    # Required env vars:
+    #   AWS_DEFAULT_REGION     — e.g. us-east-1
+    #   ATHENA_S3_STAGING_DIR  — s3://bucket/athena-results/ (query output location)
+    #   ATHENA_DATABASE        — Glue database name (create it first: aws glue create-database)
+    #
+    # Switch target:  dbt run --target athena --profiles-dir .
+    # -----------------------------------------------------------------------
+    athena:
+      type: athena
+      region_name: "{{ env_var('AWS_DEFAULT_REGION', 'us-east-1') }}"
+      s3_staging_dir: "{{ env_var('ATHENA_S3_STAGING_DIR') }}"
+      database: "{{ env_var('ATHENA_DATABASE', 'customer360') }}"
+      schema: customer360
+      threads: 4
+      # Work group (optional, default: primary)
+      # work_group: primary

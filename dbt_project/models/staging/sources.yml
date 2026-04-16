@@ -1,0 +1,49 @@
+version: 2
+
+sources:
+  - name: raw
+    schema: raw
+    tables:
+      - name: customers
+        columns:
+          - name: customer_id
+            tests:
+              - not_null
+              - unique
+          - name: email
+            tests:
+              - not_null
+          - name: plan_type
+            tests:
+              - accepted_values:
+                  values: ['free', 'basic', 'premium']
+      - name: crm_contacts
+        columns:
+          - name: contact_id
+            tests:
+              - not_null
+              - unique
+          - name: lead_source
+            tests:
+              - accepted_values:
+                  values: ['organic', 'paid', 'referral', 'direct']
+      - name: billing_transactions
+        columns:
+          - name: transaction_id
+            tests:
+              - not_null
+              - unique
+          - name: status
+            tests:
+              - accepted_values:
+                  values: ['success', 'failed', 'refunded']
+      - name: app_events
+        columns:
+          - name: event_id
+            tests:
+              - not_null
+              - unique
+          - name: event_type
+            tests:
+              - accepted_values:
+                  values: ['login', 'page_view', 'feature_use', 'export', 'api_call']

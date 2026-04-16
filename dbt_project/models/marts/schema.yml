@@ -1,0 +1,327 @@
+version: 2
+
+models:
+  - name: mart_customer_360
+    description: >
+      Wide denormalised Customer 360 table — one row per current customer. The single
+      source of truth for BI dashboards and operational reporting. Joins dim_customer
+      (identity, billing, and activity metrics) with mart_churn_scores (ML predictions)
+      and mart_customer_churn_features (account tenure). Filters to is_current = true so
+      only the latest SCD Type 2 snapshot is included. total_support_tickets is stubbed
+      at 0 pending Zendesk integration.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) from the source PostgreSQL database.
+          Primary key for this mart — exactly one row per customer.
+        tests:
+          - not_null
+          - unique
+      - name: full_name
+        description: >
+          Customer's display name, computed as first_name || ' ' || last_name.
+          Used for labels in dashboards and customer success tooling.
+      - name: email
+        description: >
+          Customer's primary email address. Used for operational contact and as the
+          cross-system join key to HubSpot CRM.
+      - name: phone
+        description: >
+          Customer's phone number as provided at account creation. Free-text format.
+      - name: plan_type
+        description: >
+          Current subscription tier: 'free', 'basic', or 'premium'. Reflects the latest
+          SCD Type 2 snapshot — use dim_customer directly for historical plan analysis.
+      - name: region
+        description: >
+          Geographic region bucket (NA, EU, APAC, LATAM, MEA) from the customer's account.
+      - name: signup_date
+        description: >
+          Calendar date the customer account was created, derived from dim_customer.valid_from.
+          Used as the cohort key for acquisition-month analysis.
+      - name: account_age_days
+        description: >
+          Number of days between signup_date and the current pipeline run date.
+          Carried from mart_customer_churn_features where it is computed via date_diff.
+      - name: is_churned
+        description: >
+          Boolean flag — true if is_active = false or churned_at is not null, false otherwise.
+          The canonical churn status flag for this mart. Simpler to filter on than checking
+          two source columns separately.
+      - name: lifetime_value
+        description: >
+          Total USD revenue collected from this customer (sum of successful billing amounts).
+          Used for prioritising retention effort — high LTV churned customers warrant escalation.
+      - name: total_transactions
+        description: >
+          Total count of billing attempts (all statuses). Measures depth of the billing
+          relationship.
+      - name: avg_transaction_amount
+        description: >
+          Average dollar amount of successful transactions. Reflects typical payment size;
+          correlated with plan tier.
+      - name: failed_payments
+        description: >
+          Absolute count of failed billing attempts. A key churn risk signal — two or more
+          failures in history significantly elevates involuntary churn probability.
+      - name: failed_payment_rate
+        description: >
+          Proportion of billing attempts that failed (0.0–1.0). Normalised billing health
+          metric comparable across customers with different transaction volumes.
+      - name: login_count_last_30d
+        description: >
+          Count of login events in the 30 days before this pipeline run. The primary
+          short-term engagement signal — zero recent logins is a strong churn leading indicator.
+      - name: feature_use_last_30d
+        description: >
+          Count of feature_use events in the last 30 days. Measures whether the customer
+          is actively using product features or just passively logged in.
+      - name: days_since_last_activity
+        description: >
+          Days since the customer's most recent event of any type. The strongest single
+          churn predictor. Value of 999 if no event history exists.
+      - name: total_support_tickets
+        description: >
+          Count of support tickets opened by this customer. Currently stubbed at 0 —
+          Zendesk integration is planned for a future pipeline iteration. When integrated,
+          high ticket volume combined with low feature use is a strong churn signal.
+      - name: churn_probability
+        description: >
+          XGBoost model's predicted probability of churn for this customer (0.0–1.0).
+          Populated by ml/score_churn.py via mart_churn_scores. NULL if the ML scoring
+          pipeline has not yet run for this customer.
+      - name: risk_bucket
+        description: >
+          Categorical churn risk tier derived from churn_probability and percentile thresholds.
+          'High' = top 15% of scores (immediate outreach), 'Medium' = next 25% (automated
+          campaign), 'Low' = bottom 60% (standard monitoring). 'Unknown' if no score exists.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was computed by the dbt pipeline run.
+      - name: source_system
+        description: >
+          Audit column — always 'mart_customer_360', identifying this as the wide Customer 360
+          mart that consolidates data from all upstream source systems.
+
+  - name: mart_customer_churn_features
+    description: >
+      Pre-computed feature table for the XGBoost churn prediction model. One row per active
+      customer. Contains the 13 numeric features and 2 categorical features (plan_type, region)
+      that the model was trained on. Refreshed on every pipeline run. This table is the
+      direct input to ml/train_churn_model.py and ml/score_churn.py.
+      Do NOT add correlated derived columns here — the feature set is intentionally curated
+      to avoid multicollinearity. Add new features only via the intermediate layer.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) from the source PostgreSQL database.
+          Primary key for this mart — one row per customer. Used to join scores back to
+          customer profiles and to write predictions to marts.churn_scores.
+        tests:
+          - not_null
+          - unique
+      - name: customer_sk
+        description: >
+          Surrogate key from the SCD Type 2 dim_customer model, linking this feature row
+          to the specific version of the customer dimension used when features were computed.
+      - name: plan_type
+        description: >
+          Customer's current subscription tier ('free', 'basic', 'premium'). One-hot encoded
+          into 3 binary columns (plan_type_free, plan_type_basic, plan_type_premium) before
+          being passed to the XGBoost model.
+      - name: region
+        description: >
+          Customer's geographic region bucket (NA, EU, APAC, LATAM, MEA). One-hot encoded
+          into 5 binary columns before model input. Replaces raw country to limit cardinality
+          to 5 dimensions rather than ~170.
+      - name: days_since_last_activity
+        description: >
+          Number of days since the customer last performed any tracked action in the product.
+          Computed as date_diff between today and last_seen_at. The single strongest predictor
+          of churn in the trained model. Value of 999 if no events on record.
+      - name: login_count_last_30d
+        description: >
+          Count of 'login' events in the 30 days preceding this pipeline run. A recency
+          feature — captures whether recent engagement is dropping relative to historical
+          average. Customers with 0 recent logins are candidates for High risk.
+      - name: feature_use_last_30d
+        description: >
+          Count of 'feature_use' events in the last 30 days. Recent product disengagement
+          at the feature level is a strong churn leading indicator, especially for premium customers.
+      - name: login_count
+        description: >
+          All-time count of login events for this customer. Historical frequency baseline.
+          Used alongside login_count_last_30d to detect recent engagement drop-off.
+      - name: feature_use_count
+        description: >
+          All-time count of feature_use events. High lifetime feature adoption is protective
+          against churn — customers who deeply use the product are harder to replace.
+      - name: total_sessions
+        description: >
+          All-time count of distinct user sessions. A normalised frequency measure that
+          is less sensitive to session length variation than total_events.
+      - name: total_events
+        description: >
+          All-time count of all event types combined. Broad volume signal for overall
+          product engagement across the customer's full history.
+      - name: lifetime_value
+        description: >
+          Sum of all successfully collected payments in USD. Monetary (M) component of the
+          RFM framework. High LTV customers typically receive more targeted retention interventions.
+      - name: avg_transaction_amount
+        description: >
+          Average dollar amount of successful transactions. Reflects the customer's typical
+          payment size and is correlated with plan tier but not perfectly — some free customers
+          make one-off purchases.
+      - name: total_transactions
+        description: >
+          Total count of billing attempts (all statuses). Represents billing relationship depth.
+          Used in conjunction with failed_payments to compute the failure rate.
+      - name: failed_payments
+        description: >
+          Absolute count of failed billing attempts. A direct billing health indicator.
+          Customers with 2+ failed payments in their history have significantly elevated
+          churn risk due to involuntary churn pathways.
+      - name: failed_payment_rate
+        description: >
+          Proportion of billing attempts that failed (0.0–1.0). Normalised metric that
+          is comparable across customers with different transaction volumes. Used in the
+          model alongside failed_payments to capture both absolute and relative billing stress.
+      - name: account_age_days
+        description: >
+          Number of days between the customer's account creation date and the current pipeline
+          run date. Tenure feature — newer customers (< 90 days) have higher churn rates
+          regardless of engagement, while customers who survive past 12 months are significantly
+          more stable.
+      - name: churn_label
+        description: >
+          Binary target variable for model training. 1 = churned (is_active = false or
+          churned_at is not null), 0 = active customer. This column must NOT be used as a
+          model feature — it is the ground truth label only. Included in the feature table
+          for convenience during training and evaluation.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this feature row was computed by the dbt pipeline.
+      - name: source_system
+        description: >
+          Audit column — always 'customer360_core', indicating this mart was derived from the
+          core dim_customer table which aggregates all source systems.
+
+  - name: mart_ltv_cohort
+    description: >
+      Monthly cohort analysis table aggregating LTV and churn metrics by customer acquisition
+      month and subscription plan. One row per cohort_month + plan_type combination.
+      Enables retention curve analysis, plan-level LTV comparison, and cohort-based churn
+      rate tracking. Consumed by the BI dashboard for product and finance teams.
+    columns:
+      - name: cohort_month
+        description: >
+          The calendar month (first day of month, date type) when customers in this cohort
+          first created their accounts. The cohort definition key — customers are assigned
+          to a cohort permanently based on their created_at date.
+        tests:
+          - not_null
+      - name: plan_type
+        description: >
+          The subscription plan used to sub-segment each cohort ('free', 'basic', 'premium').
+          Combined with cohort_month as the compound GROUP BY key for this table.
+        tests:
+          - not_null
+      - name: cohort_size
+        description: >
+          Total number of customers who signed up in this cohort_month on this plan_type.
+          The denominator for all rate calculations derived from this table.
+        tests:
+          - not_null
+      - name: total_ltv
+        description: >
+          Sum of lifetime_value (successful payments in USD) across all customers in this
+          cohort segment. Absolute revenue contribution of the cohort.
+      - name: avg_ltv
+        description: >
+          Average lifetime_value per customer within this cohort segment. The primary LTV
+          metric for cohort comparison — normalised for cohort size differences.
+      - name: churned_count
+        description: >
+          Count of customers in this cohort segment where is_active = false. Used to
+          compute the churn rate for the cohort (churned_count / cohort_size).
+      - name: active_count
+        description: >
+          Count of customers in this cohort segment where is_active = true. Complements
+          churned_count — active_count + churned_count should equal cohort_size.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this cohort summary row was last computed.
+      - name: source_system
+        description: >
+          Audit column — always 'customer360_core', reflecting that this mart is derived
+          from dim_customer which consolidates all source systems.
+
+  - name: mart_churn_scores
+    description: >
+      Customer churn risk scores produced by the XGBoost churn prediction model and written
+      back to the warehouse by ml/score_churn.py. One row per customer, refreshed daily.
+      This table drives the customer success team's intervention workflows:
+      High risk = personal outreach, Medium risk = automated email campaign, Low risk = monitoring.
+      The churn_probability and risk_bucket columns are populated by the ML scoring script —
+      the dbt model provides the structural scaffold and column contracts.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID). Primary key for this table. Used to join churn
+          scores back to dim_customer for enriched customer profiles in dashboards.
+        tests:
+          - not_null
+          - unique
+      - name: customer_sk
+        description: >
+          Surrogate key from dim_customer, linking the score to the specific SCD Type 2 version
+          of the customer record that was active when scoring was performed.
+      - name: plan_type
+        description: >
+          Customer's subscription tier at time of scoring ('free', 'basic', 'premium').
+          Included for segmentation — churn patterns differ significantly across plan tiers.
+      - name: days_since_last_activity
+        description: >
+          Number of days since the customer's last recorded application event at score time.
+          The most important single feature driving the churn_probability score.
+          Included here for scorecard display without requiring a join to dim_customer.
+      - name: failed_payments
+        description: >
+          Absolute count of failed billing attempts for this customer.
+          Included in the scorecard as a key risk signal alongside the probability score.
+      - name: login_count
+        description: >
+          All-time login count for this customer, denormalised from the feature table
+          for display in the customer success scorecard without additional joins.
+      - name: lifetime_value
+        description: >
+          Total USD revenue collected from this customer. Included in the scorecard to
+          help prioritise intervention effort — a High risk customer with $5,000 LTV
+          warrants more immediate action than one with $10 LTV.
+      - name: churn_label
+        description: >
+          Ground-truth churn label (1 = churned, 0 = active) from the feature table.
+          Included for model monitoring — allows daily tracking of how many true churners
+          were correctly scored as High risk.
+      - name: churn_probability
+        description: >
+          The model's predicted probability that this customer will churn, expressed as a
+          float between 0.0 and 1.0. Produced by XGBoost's predict_proba() method.
+          Thresholds are set at the 60th percentile (Low/Medium boundary) and 85th percentile
+          (Medium/High boundary) of the full score distribution at scoring time.
+      - name: risk_bucket
+        description: >
+          Categorical risk tier derived from churn_probability and the percentile thresholds.
+          'High' = top 15% of scores — immediate outreach recommended.
+          'Medium' = next 25% — automated retention campaign.
+          'Low' = bottom 60% — standard monitoring cadence.
+          Thresholds are recomputed on each training run and stored in ml/models/risk_thresholds.json.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this score row was written by ml/score_churn.py.
+          Use this to verify scores are fresh (should be within 24 hours of pipeline run).
+      - name: source_system
+        description: >
+          Audit column — always 'ml_churn_model', identifying this record as ML model output
+          rather than a raw source or dbt transformation.

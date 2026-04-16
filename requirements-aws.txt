@@ -1,0 +1,16 @@
+# AWS-specific dependencies for the cloud deployment path.
+# Install in addition to requirements.txt:
+#   pip install -r requirements-aws.txt
+#
+# These are intentionally separate from requirements.txt so the local
+# DuckDB pipeline does not depend on AWS credentials or AWS SDK.
+
+# S3 data lake upload (deploy/upload_to_s3.py)
+boto3>=1.34.0
+
+# dbt adapter for Amazon Redshift (profiles.yml redshift_serverless target)
+# Pin to the same dbt-core major.minor as requirements.txt (1.7.x)
+dbt-redshift>=1.7.0,<1.8.0
+
+# dbt adapter for Amazon Athena (alternative to Redshift — see docs/aws_deployment.md)
+dbt-athena-community>=1.7.0,<1.8.0

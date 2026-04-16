@@ -1,0 +1,251 @@
+version: 2
+
+models:
+  - name: stg_customers
+    description: >
+      Lightly cleaned customer records ingested from the PostgreSQL operational database via
+      Debezium CDC. One row per customer. No business logic is applied — only column renaming
+      and type casting. This is the single source of truth for customer identity attributes.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) from the source PostgreSQL database.
+          Used as the primary natural key to join customer records across all layers.
+        tests:
+          - not_null
+          - unique
+      - name: email
+        description: >
+          Customer's primary email address as stored in the operational database.
+          Used as the cross-system join key to match customers to their HubSpot CRM record.
+        tests:
+          - not_null
+      - name: phone
+        description: >
+          Customer's phone number in free-text format as provided at signup.
+          Not used for joins — included for operational reference only.
+      - name: first_name
+        description: Customer's given name as recorded at account creation.
+      - name: last_name
+        description: Customer's family name as recorded at account creation.
+      - name: plan_type
+        description: >
+          The subscription tier the customer is currently on. Controls feature access and billing
+          cadence. One of 'free' (no charge), 'basic' (entry-level paid), or 'premium' (full
+          feature access). Changing this value triggers an SCD Type 2 update in dim_customer.
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['free', 'basic', 'premium']
+      - name: region
+        description: >
+          Geographic region bucketed from the customer's country at signup.
+          Collapsed from ~170 country codes into 5 regions (NA, EU, APAC, LATAM, MEA) to
+          prevent high-cardinality one-hot explosion in ML feature tables.
+      - name: city
+        description: City associated with the customer's account, used for geographic reporting.
+      - name: is_active
+        description: >
+          Boolean flag indicating whether the customer account is currently active (true) or has
+          been churned/cancelled (false). Set to false by the source system when a customer
+          cancels or is deactivated. Drives the churn_label in the ML feature mart.
+        tests:
+          - not_null
+      - name: churned_at
+        description: >
+          Timestamp when the customer formally churned or cancelled their account. NULL for
+          active customers. Populated by the billing or CRM system upon cancellation.
+          Used alongside is_active to define the churn_label target variable.
+      - name: created_at
+        description: >
+          Timestamp when the customer account was first created in the source PostgreSQL database.
+          Used to calculate account_age_days in the churn feature mart and as valid_from in
+          the SCD Type 2 dim_customer model.
+      - name: updated_at
+        description: >
+          Timestamp of the last update to any field on this customer record in the source system.
+          Used to detect changed rows during incremental CDC processing.
+      - name: loaded_at
+        description: >
+          Audit column — the UTC timestamp when this row was written into the raw data lake by
+          the ingestion pipeline. Enables freshness monitoring and late-arriving data detection.
+      - name: source_system
+        description: >
+          Audit column — identifies the upstream system that produced this record.
+          Always 'postgres_cdc' for this model, confirming data came through the Debezium CDC pipeline.
+
+  - name: stg_crm_contacts
+    description: >
+      Lightly cleaned CRM contact records ingested from the HubSpot API via nightly API pull.
+      One row per contact. Each contact maps to a customer via the customer_email field.
+      Not all customers may have a matching CRM contact (left join in the intermediate layer).
+    columns:
+      - name: contact_id
+        description: >
+          Unique identifier for the HubSpot contact record (UUID generated during ingestion).
+          Not the same as customer_id — this is the CRM-system-specific identifier.
+        tests:
+          - not_null
+          - unique
+      - name: customer_email
+        description: >
+          Email address of the contact in HubSpot. Used as the foreign key to join this record
+          to stg_customers.email. Must match exactly (case-sensitive) for the join to succeed.
+        tests:
+          - not_null
+      - name: hubspot_id
+        description: >
+          The native numeric contact ID from HubSpot (e.g. '482910'). Useful for deep-linking
+          back to the HubSpot UI or for API lookups. Stored as VARCHAR to preserve leading zeros.
+      - name: lead_source
+        description: >
+          The acquisition channel through which this customer originally discovered the product.
+          One of 'organic' (SEO/direct), 'paid' (paid advertising), 'referral' (referral program),
+          or 'direct' (typed URL or unknown source). Used in cohort and LTV analysis.
+        tests:
+          - accepted_values:
+              values: ['organic', 'paid', 'referral', 'direct']
+      - name: account_manager
+        description: >
+          Full name of the assigned account manager or sales rep in HubSpot.
+          Used for operational reporting — not a join key.
+      - name: lifecycle_stage
+        description: >
+          HubSpot lifecycle stage classification for this contact.
+          'lead' = prospect not yet converted, 'customer' = active paying customer,
+          'churned' = previously paying customer who cancelled. Should correlate with is_active
+          in stg_customers but may lag due to CRM update delays.
+        tests:
+          - accepted_values:
+              values: ['lead', 'customer', 'churned']
+      - name: created_at
+        description: >
+          Timestamp when the HubSpot contact record was created. Typically matches or slightly
+          trails stg_customers.created_at due to CRM sync delays.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was written by the HubSpot API pull script.
+      - name: source_system
+        description: >
+          Audit column — always 'hubspot_crm', confirming this record came from the HubSpot
+          API pipeline rather than the CDC or billing feed.
+
+  - name: stg_billing_transactions
+    description: >
+      Lightly cleaned billing transaction records from the billing system. One row per
+      transaction attempt. Includes both successful and failed payment events. Source data
+      arrives via nightly file export from the billing system loaded as Parquet to the data lake.
+    columns:
+      - name: transaction_id
+        description: >
+          Unique identifier for the billing transaction (UUID). Serves as the primary key
+          for fct_transactions and is used to deduplicate records on re-runs.
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: >
+          Foreign key reference to stg_customers.customer_id. Links each transaction to the
+          customer who was billed. Always present — transactions without a customer are rejected
+          at source.
+        tests:
+          - not_null
+      - name: amount
+        description: >
+          The billed amount in the transaction currency (typically USD). Represents the charge
+          attempted, regardless of outcome. For 'failed' transactions this is the amount that
+          was attempted but not collected. Always a positive value.
+        tests:
+          - not_null
+      - name: currency
+        description: >
+          ISO 4217 three-letter currency code (e.g. 'USD'). Currently always 'USD' but included
+          for future multi-currency support.
+      - name: status
+        description: >
+          Outcome of the payment attempt. 'success' = payment collected, 'failed' = payment
+          declined or errored, 'refunded' = previously successful payment reversed. Determines
+          which transactions count toward lifetime_value in the billing summary.
+        tests:
+          - accepted_values:
+              values: ['success', 'failed', 'refunded']
+      - name: plan_type
+        description: >
+          The subscription plan active at the time of this transaction. Denormalised from the
+          customer record at billing time, so historical transactions reflect the plan that was
+          active when the charge occurred — even if the customer has since changed plans.
+      - name: billing_period_start
+        description: >
+          The first day of the subscription period this transaction covers (always the 1st of a
+          month). Used for period-over-period revenue analysis.
+      - name: billing_period_end
+        description: >
+          The last day of the subscription period this transaction covers (always the last day
+          of a month). Paired with billing_period_start for billing period reporting.
+      - name: created_at
+        description: >
+          Timestamp when the transaction was initiated in the billing system. Used for time-series
+          revenue analysis and recency calculations.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was written into the raw data lake by the
+          nightly billing export loader.
+      - name: source_system
+        description: >
+          Audit column — always 'billing_system', confirming data origin.
+
+  - name: stg_app_events
+    description: >
+      Lightly cleaned application event stream records from the product tracking system.
+      One row per discrete user action. High-volume table (tens of thousands to hundreds of
+      thousands of rows per day). Events are the primary behavioral signal used for
+      customer activity aggregation and churn feature engineering.
+    columns:
+      - name: event_id
+        description: >
+          Unique identifier for a single event occurrence (UUID). Used for deduplication across
+          pipeline re-runs. Should never repeat within the same source batch.
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: >
+          Foreign key reference to stg_customers.customer_id. Identifies which customer
+          performed the action. All events must be attributable to a known customer.
+        tests:
+          - not_null
+      - name: event_type
+        description: >
+          Classification of the action the customer performed. 'login' = authenticated session
+          start; 'page_view' = navigated to any page; 'feature_use' = interacted with a named
+          product feature; 'export' = exported data from the platform; 'api_call' = made a
+          programmatic API request. Used to compute login_count, feature_use_count, etc.
+        tests:
+          - not_null
+          - accepted_values:
+              values: ['login', 'page_view', 'feature_use', 'export', 'api_call']
+      - name: event_timestamp
+        description: >
+          The UTC timestamp when the event occurred in the application, as recorded by the
+          frontend or backend tracking code. Used for recency calculations such as
+          days_since_last_activity and login_count_last_30d.
+      - name: session_id
+        description: >
+          Groups events that occurred within the same user session (UUID). A session is defined
+          as a continuous period of activity with no more than 30 minutes of inactivity.
+          Used to count total_sessions in the activity summary.
+      - name: properties
+        description: >
+          JSON-encoded dictionary of event-specific metadata. For 'feature_use' events,
+          contains 'feature_name' (one of dashboard, reports, export, api, settings).
+          For navigation events, contains 'page' (URI path) and 'ip' (anonymised IP).
+          Schema may vary by event_type — consumers should handle missing keys gracefully.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was written into the raw data lake
+          by the event stream ingestion pipeline.
+      - name: source_system
+        description: >
+          Audit column — always 'app_tracking', confirming this record originated from the
+          product event tracking system.
+

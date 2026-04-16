@@ -1,0 +1,273 @@
+version: 2
+
+models:
+  - name: dim_customer
+    description: >
+      The central customer dimension table implementing SCD Type 2 history tracking.
+      Each row represents one version of a customer's profile — when key attributes change
+      (plan_type, lifecycle_stage, etc.), a new row is inserted with updated valid_from/valid_to
+      dates rather than overwriting the existing record. Query WHERE is_current = true to get
+      the latest state for each customer. Joins billing and activity summaries from the
+      intermediate layer to provide a single wide table for all customer analytics.
+    columns:
+      - name: customer_sk
+        description: >
+          Surrogate key for SCD Type 2 — a composite of customer_id and the pipeline run date
+          (format: '{uuid}_{YYYYMMDD}'). Uniquely identifies a specific version of a customer
+          record across all pipeline runs. Used as the foreign key in fct_transactions and
+          fct_events to link facts to the correct historical customer snapshot.
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: >
+          Natural business key — the UUID from the source PostgreSQL database. Multiple rows
+          with the same customer_id may exist in this table if the customer's record has been
+          updated (SCD Type 2). Filter is_current = true to get one row per customer.
+        tests:
+          - not_null
+      - name: email
+        description: >
+          Customer's primary email address. In SCD Type 1 semantics — always reflects the
+          current email rather than tracking history (email changes overwrite, not version).
+      - name: phone
+        description: Customer's phone number. SCD Type 1 — always current, no history tracked.
+      - name: first_name
+        description: Customer's given name. SCD Type 1 — always reflects current value.
+      - name: last_name
+        description: Customer's family name. SCD Type 1 — always reflects current value.
+      - name: plan_type
+        description: >
+          The subscription tier at the time this SCD2 version was created ('free', 'basic',
+          or 'premium'). SCD Type 2 — historical versions reflect the plan at that time,
+          allowing analysis of plan upgrade/downgrade patterns over time.
+        tests:
+          - not_null
+      - name: region
+        description: >
+          Geographic region bucket (NA, EU, APAC, LATAM, MEA) as of this record version.
+          SCD Type 1 — always reflects the current region on file.
+      - name: city
+        description: City associated with the account. SCD Type 1.
+      - name: is_active
+        description: >
+          Boolean flag indicating whether the customer account is currently active (true) or
+          churned/cancelled (false) as of this record version.
+      - name: churned_at
+        description: >
+          Timestamp of account cancellation in the source system. NULL for active customers.
+          Present on the version that captured the churn event.
+      - name: hubspot_id
+        description: >
+          Native HubSpot contact ID from the CRM system. NULL if no HubSpot contact matched
+          this customer's email during the last enrichment run.
+      - name: lead_source
+        description: >
+          Customer acquisition channel from HubSpot ('organic', 'paid', 'referral', 'direct').
+          NULL if no CRM match. SCD Type 1 — always reflects the current CRM value.
+      - name: account_manager
+        description: >
+          Full name of the assigned HubSpot account manager. NULL if no CRM match.
+          Included for operational reporting only.
+      - name: lifecycle_stage
+        description: >
+          HubSpot lifecycle classification ('lead', 'customer', 'churned'). NULL if no CRM match.
+          May lag is_active by up to 24 hours due to nightly CRM sync.
+      - name: total_transactions
+        description: >
+          Total count of all billing attempts (any status) for this customer as of the most
+          recent pipeline run. Denormalised from int_customer_billing_summary.
+      - name: lifetime_value
+        description: >
+          Sum of all successfully collected payments (status = 'success') for this customer
+          in USD. The canonical LTV metric used in cohort and segment analysis.
+      - name: avg_transaction_amount
+        description: >
+          Average dollar amount of successful transactions. NULL if no successful payments exist.
+          Reflects the customer's typical billing size.
+      - name: first_payment_at
+        description: >
+          Timestamp of the customer's earliest billing transaction (any status). Marks the
+          start of the commercial relationship.
+      - name: last_payment_at
+        description: >
+          Timestamp of the customer's most recent billing transaction (any status).
+      - name: failed_payments
+        description: >
+          Absolute count of failed payment attempts for this customer. A key churn risk signal —
+          repeated billing failures are strongly associated with involuntary churn.
+      - name: failed_payment_rate
+        description: >
+          Proportion of billing attempts that failed (0.0–1.0). Normalised version of
+          failed_payments, comparable across customers with different transaction volumes.
+      - name: total_events
+        description: >
+          All-time count of application events for this customer. Broad engagement volume metric.
+      - name: total_sessions
+        description: >
+          All-time count of distinct user sessions. Measures frequency of engagement more
+          meaningfully than raw event count.
+      - name: login_count
+        description: >
+          All-time count of 'login' events. Historical frequency of authentication sessions.
+      - name: login_count_last_30d
+        description: >
+          Count of login events in the 30 days preceding the pipeline run date. Critical recency
+          signal — zero recent logins combined with high days_since_last_activity indicates
+          disengagement and elevated churn risk.
+      - name: feature_use_count
+        description: >
+          All-time count of 'feature_use' events. High feature adoption correlates with
+          lower churn probability.
+      - name: feature_use_last_30d
+        description: >
+          Count of 'feature_use' events in the last 30 days. Recent feature disengagement
+          is a leading indicator of churn, especially for premium-tier customers.
+      - name: days_since_last_activity
+        description: >
+          Integer number of days between the customer's most recent event of any type and
+          today's date at pipeline run time. The strongest single churn predictor in the model.
+          Value of 999 indicates no event history exists for this customer.
+      - name: last_seen_at
+        description: >
+          Timestamp of the customer's most recent application event. The raw source of the
+          days_since_last_activity calculation.
+      - name: valid_from
+        description: >
+          SCD Type 2 — the timestamp from which this version of the customer record is valid.
+          Set to the customer's created_at on the first load. Updated to the pipeline run
+          timestamp when a change to a tracked attribute (e.g. plan_type) is detected.
+      - name: valid_to
+        description: >
+          SCD Type 2 — the timestamp at which this version of the customer record was superseded.
+          Set to '9999-12-31' for the current active version. When a new version is created,
+          this field on the previous version is updated to the new version's valid_from date.
+      - name: is_current
+        description: >
+          SCD Type 2 convenience flag — true for the most recent version of each customer,
+          false for historical versions. Always filter WHERE is_current = true for current-state
+          reporting. Equivalent to WHERE valid_to = '9999-12-31'.
+        tests:
+          - not_null
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was written by the dbt pipeline run.
+          Enables tracing when a specific customer version was created.
+      - name: source_system
+        description: >
+          Audit column — always 'customer360_core', identifying this as a core-layer
+          derived record that combines data from multiple source systems.
+
+  - name: fct_transactions
+    description: >
+      Billing transaction fact table. One row per billing attempt, linked to the customer
+      dimension via both the natural key (customer_id) and the surrogate key (customer_sk).
+      Preserves the full transaction history including failures and refunds.
+      Used for revenue reporting, cohort LTV analysis, and billing health monitoring.
+    columns:
+      - name: transaction_id
+        description: >
+          Unique identifier for the billing transaction (UUID from the billing source system).
+          Primary key for this fact table. Used for deduplication on pipeline re-runs.
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: >
+          Natural key of the customer associated with this transaction. Foreign key to
+          dim_customer.customer_id. Use customer_sk for joins that require the correct
+          historical snapshot at the time of the transaction.
+        tests:
+          - not_null
+      - name: customer_sk
+        description: >
+          Surrogate key linking this transaction to the specific SCD Type 2 version of the
+          customer record that was active at pipeline run time. Enables historical dimension
+          lookups when querying with as-of semantics.
+      - name: amount
+        description: >
+          The dollar amount of the billing attempt. Always positive — represents the charge
+          attempted regardless of whether it succeeded. For revenue calculations, filter on
+          status = 'success'.
+        tests:
+          - not_null
+      - name: currency
+        description: >
+          ISO 4217 currency code for this transaction. Currently always 'USD'. Included
+          for future multi-currency support.
+      - name: status
+        description: >
+          Outcome of the billing attempt: 'success' (payment collected), 'failed' (payment
+          declined or errored), or 'refunded' (previously successful payment reversed).
+      - name: plan_type
+        description: >
+          The subscription plan active at the time of this specific transaction. Denormalised
+          from the customer record at billing time — reflects historical plan, not current plan.
+      - name: billing_period_start
+        description: >
+          First day of the subscription period this charge covers (always the 1st of a month).
+      - name: billing_period_end
+        description: >
+          Last day of the subscription period this charge covers (always the last day of a month).
+      - name: transaction_at
+        description: >
+          Timestamp when the billing attempt was initiated in the source billing system.
+          Renamed from created_at at the staging layer for semantic clarity.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this row was ingested into the data lake and
+          subsequently loaded into the warehouse.
+      - name: source_system
+        description: >
+          Audit column — always 'billing_system', confirming this record came from the
+          billing transaction source.
+
+  - name: fct_events
+    description: >
+      Application event fact table. One row per discrete user action recorded by the product
+      tracking system. The highest-volume table in the warehouse. Linked to the customer
+      dimension via customer_id and customer_sk. Used for session analysis, feature adoption
+      tracking, and computing the behavioral features used in churn prediction.
+    columns:
+      - name: event_id
+        description: >
+          Unique identifier for a single event occurrence (UUID generated by the tracking system).
+          Primary key for this table. Used for deduplication on pipeline re-runs.
+        tests:
+          - not_null
+          - unique
+      - name: customer_id
+        description: >
+          Natural key of the customer who performed this action. Foreign key to dim_customer.customer_id.
+        tests:
+          - not_null
+      - name: customer_sk
+        description: >
+          Surrogate key linking this event to the SCD Type 2 customer dimension snapshot
+          active at pipeline run time.
+      - name: event_type
+        description: >
+          Classification of the user action. 'login' = authenticated session start;
+          'page_view' = any page navigation; 'feature_use' = named product feature interaction;
+          'export' = data export from the platform; 'api_call' = programmatic API request.
+        tests:
+          - not_null
+      - name: event_timestamp
+        description: >
+          UTC timestamp when the event occurred as recorded by the application.
+          Used for recency calculations (days_since_last_activity, login_count_last_30d).
+      - name: session_id
+        description: >
+          Groups events within the same continuous user session (UUID). A session boundary
+          is defined as 30 minutes of inactivity. Used to calculate total_sessions.
+      - name: properties
+        description: >
+          JSON-encoded event metadata. Schema varies by event_type. For 'feature_use':
+          contains 'feature_name'. For all events: contains 'page' (URI path) and 'ip'
+          (client IP address). Consumers must handle missing or null keys gracefully.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this event row was written into the warehouse.
+      - name: source_system
+        description: >
+          Audit column — always 'app_tracking', confirming origin from the product event stream.

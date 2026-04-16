@@ -1,0 +1,205 @@
+version: 2
+
+models:
+  - name: int_customer_enriched
+    description: >
+      Customers enriched with their matching HubSpot CRM contact record via a LEFT JOIN on
+      email address. One row per customer — customers without a CRM match retain NULL values
+      for CRM-sourced columns. This is the canonical customer profile used by dim_customer.
+      Business rules are applied here (e.g. regional classification) before the core layer.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) from the source PostgreSQL database, propagated
+          unchanged from stg_customers. Primary join key for all downstream models.
+        tests:
+          - not_null
+          - unique
+      - name: email
+        description: >
+          Customer's primary email address, propagated from stg_customers. Serves as the
+          cross-system link used to join this record to the HubSpot CRM contact.
+        tests:
+          - not_null
+      - name: phone
+        description: Customer's phone number as provided at account creation, carried through for reference.
+      - name: first_name
+        description: Customer's given name, carried through from stg_customers unchanged.
+      - name: last_name
+        description: Customer's family name, carried through from stg_customers unchanged.
+      - name: plan_type
+        description: >
+          The customer's current subscription tier ('free', 'basic', or 'premium'),
+          carried through from stg_customers. Drives SCD Type 2 versioning in dim_customer
+          when this value changes over time.
+        tests:
+          - not_null
+      - name: region
+        description: >
+          Geographic region bucket derived from the customer's country at signup.
+          One of NA, EU, APAC, LATAM, MEA. Replaces raw country code to avoid
+          high-cardinality one-hot expansion in ML feature tables.
+      - name: city
+        description: City from the customer's account profile, included for geographic reporting.
+      - name: is_active
+        description: >
+          Whether the customer account is currently active (true) or churned/cancelled (false).
+          Propagated from stg_customers without modification.
+      - name: churned_at
+        description: >
+          Timestamp of account cancellation, or NULL if the customer is active.
+          Propagated from stg_customers; used alongside is_active to define the churn_label target.
+      - name: created_at
+        description: >
+          Timestamp when the customer account was first created in the source system.
+          Becomes valid_from in the SCD Type 2 dim_customer model.
+      - name: updated_at
+        description: >
+          Timestamp of the last update to the customer record in the source system.
+          Used to identify records changed since the last pipeline run.
+      - name: hubspot_id
+        description: >
+          Native HubSpot contact ID for the matched CRM record. NULL if no HubSpot contact
+          matched this customer's email address. Useful for deep-linking to the HubSpot UI.
+      - name: lead_source
+        description: >
+          Acquisition channel from HubSpot ('organic', 'paid', 'referral', 'direct'). NULL
+          if the customer has no matching CRM contact. Used in acquisition cohort analysis.
+      - name: account_manager
+        description: >
+          Full name of the assigned account manager from HubSpot. NULL if no CRM match.
+          Included for operational reporting only — not used in metrics calculations.
+      - name: lifecycle_stage
+        description: >
+          HubSpot lifecycle stage ('lead', 'customer', 'churned'). NULL if no CRM match.
+          May lag the is_active flag by up to 24 hours due to nightly CRM sync cadence.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this intermediate view was materialised.
+          Set to current_timestamp at query execution time.
+      - name: source_system
+        description: >
+          Audit column — always 'intermediate', indicating this record was produced by the
+          intermediate transformation layer rather than a raw source system.
+
+  - name: int_customer_billing_summary
+    description: >
+      Per-customer aggregation of all billing transaction history. One row per customer,
+      regardless of transaction count. Computed from stg_billing_transactions including
+      all transaction statuses (success, failed, refunded). Used as an input to dim_customer
+      and the churn feature mart.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) — the GROUP BY key for this aggregation.
+          Foreign key to stg_customers.customer_id.
+        tests:
+          - not_null
+          - unique
+      - name: total_transactions
+        description: >
+          Total count of all billing transaction attempts for this customer, regardless of
+          outcome. Includes successes, failures, and refunds. A proxy for billing history depth.
+        tests:
+          - not_null
+      - name: total_revenue
+        description: >
+          Sum of the amount for all transactions where status = 'success'. Represents actual
+          collected revenue from this customer — excludes failed and refunded amounts.
+      - name: avg_transaction_amount
+        description: >
+          Average amount across successful transactions only. NULL if the customer has no
+          successful transactions. Reflects the customer's typical payment size.
+      - name: first_payment_at
+        description: >
+          Timestamp of the customer's earliest transaction (any status). Marks the beginning
+          of the billing relationship. Used alongside created_at for onboarding analysis.
+      - name: last_payment_at
+        description: >
+          Timestamp of the customer's most recent transaction (any status). A recency signal
+          for billing activity — not the same as last product activity (see last_seen_at).
+      - name: failed_payments
+        description: >
+          Count of transactions where status = 'failed'. An absolute measure of billing health.
+          High values are a churn predictor — repeated payment failures often precede cancellation.
+      - name: failed_payment_rate
+        description: >
+          Proportion of all transaction attempts that resulted in failure (failed_payments /
+          total_transactions). A relative measure of billing health between 0.0 and 1.0.
+          More comparable across customers than the raw failed_payments count.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this intermediate view was materialised.
+      - name: source_system
+        description: >
+          Audit column — always 'billing_aggregate', indicating this is a pre-aggregated
+          billing summary rather than a raw billing record.
+
+  - name: int_customer_activity_summary
+    description: >
+      Per-customer aggregation of all application event history. One row per customer.
+      Captures both all-time behavioral counts and recent (last 30 days) signals separately.
+      Recent signals are especially important for churn detection — a customer who was
+      historically active but has gone quiet in the last 30 days is a high-risk churn candidate.
+    columns:
+      - name: customer_id
+        description: >
+          Unique customer identifier (UUID) — the GROUP BY key for this aggregation.
+          Foreign key to stg_customers.customer_id.
+        tests:
+          - not_null
+          - unique
+      - name: total_events
+        description: >
+          Count of all event records attributed to this customer across their entire account
+          history. A broad measure of overall product engagement volume.
+        tests:
+          - not_null
+      - name: total_sessions
+        description: >
+          Count of distinct session_id values across all events for this customer. Measures
+          how many discrete sessions of activity the customer has had. More meaningful than
+          raw event count for understanding frequency of engagement.
+      - name: login_count
+        description: >
+          All-time count of events with event_type = 'login'. Measures how often the customer
+          has authenticated with the product over their full account lifetime.
+      - name: feature_use_count
+        description: >
+          All-time count of events with event_type = 'feature_use'. Measures how often the
+          customer has actively used named product features (dashboard, reports, export, etc.).
+          High feature adoption is negatively correlated with churn.
+      - name: export_count
+        description: >
+          All-time count of events with event_type = 'export'. Customers who export data
+          are integrating the product into workflows — a strong retention signal.
+      - name: login_count_last_30d
+        description: >
+          Count of 'login' events in the 30-day window ending at pipeline run time. A recency
+          signal — a drop in recent logins relative to historical average is a leading churn
+          indicator. Customers with login_count_last_30d = 0 and days_since_last_activity > 14
+          are candidates for High risk classification.
+      - name: feature_use_last_30d
+        description: >
+          Count of 'feature_use' events in the 30-day window ending at pipeline run time.
+          Recent feature disengagement is a strong churn signal, particularly for premium customers.
+      - name: first_seen_at
+        description: >
+          Timestamp of the earliest event recorded for this customer. Marks when they first
+          used the product — may differ from account created_at if there was an onboarding delay.
+      - name: last_seen_at
+        description: >
+          Timestamp of the most recent event of any type for this customer. The primary recency
+          signal for days_since_last_activity calculation.
+      - name: days_since_last_activity
+        description: >
+          Integer number of days between last_seen_at and the current date at pipeline run time.
+          The single most important churn predictor — customers inactive for 30+ days are at
+          elevated risk regardless of other metrics. Set to 999 if no events exist for the customer.
+      - name: loaded_at
+        description: >
+          Audit column — UTC timestamp when this intermediate view was materialised.
+      - name: source_system
+        description: >
+          Audit column — always 'events_aggregate', indicating this is a pre-aggregated
+          activity summary derived from the app event stream.

@@ -1,0 +1,23 @@
+[
+  "days_since_last_activity",
+  "login_count_last_30d",
+  "feature_use_last_30d",
+  "login_count",
+  "feature_use_count",
+  "total_sessions",
+  "total_events",
+  "lifetime_value",
+  "avg_transaction_amount",
+  "total_transactions",
+  "failed_payments",
+  "failed_payment_rate",
+  "account_age_days",
+  "plan_type_basic",
+  "plan_type_free",
+  "plan_type_premium",
+  "region_APAC",
+  "region_EU",
+  "region_LATAM",
+  "region_MEA",
+  "region_NA"
+]
