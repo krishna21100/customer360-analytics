@@ -1,6 +1,7 @@
 # Python virtual environments
 .venv/
 .venv-airflow/
+.venv-athena/
 
 # Python bytecode
 __pycache__/
@@ -50,3 +51,6 @@ export/powerbi/*.xlsx
 
 # Local config
 .local/
+
+# Claude Code session data and worktrees
+.claude/

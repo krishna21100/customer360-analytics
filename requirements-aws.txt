@@ -14,3 +14,7 @@ dbt-redshift>=1.7.0,<1.8.0
 
 # dbt adapter for Amazon Athena (alternative to Redshift — see docs/aws_deployment.md)
 dbt-athena-community>=1.7.0,<1.8.0
+
+# PyAthena client for reading Athena query results into pandas
+# (used by ml/*.py and dashboard/app.py when ATHENA_MODE=true)
+pyathena>=3.0.0

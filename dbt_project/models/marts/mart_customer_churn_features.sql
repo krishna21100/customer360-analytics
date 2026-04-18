@@ -28,7 +28,7 @@ final as (
         failed_payments,
         failed_payment_rate,
         -- Tenure
-        date_diff('day', valid_from, current_timestamp) as account_age_days,
+        date_diff('day', valid_from::timestamp, current_timestamp::timestamp) as account_age_days,
         -- Target variable
         case when is_active = false or churned_at is not null then 1 else 0 end as churn_label,
         loaded_at,

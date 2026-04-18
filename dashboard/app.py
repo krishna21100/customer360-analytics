@@ -6,6 +6,7 @@ Run:  streamlit run dashboard/app.py
 """
 
 import io
+import os
 import pathlib
 import re
 
@@ -17,12 +18,21 @@ import streamlit as st
 from PIL import Image
 
 # ---------------------------------------------------------------------------
-# Paths
+# Paths & mode
 # ---------------------------------------------------------------------------
 SCRIPT_DIR   = pathlib.Path(__file__).parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 DB_PATH      = PROJECT_ROOT / "warehouse" / "customer360.duckdb"
 FI_IMG_PATH  = PROJECT_ROOT / "ml" / "models" / "feature_importance.png"
+
+# When ATHENA_MODE=true, read from Amazon Athena via PyAthena instead of DuckDB.
+ATHENA_MODE    = os.environ.get("ATHENA_MODE", "").lower() in ("1", "true", "yes")
+ATHENA_REGION  = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
+ATHENA_STAGING = os.environ.get(
+    "ATHENA_S3_STAGING_DIR",
+    "s3://customer360-krishna-datalake/athena-results/",
+)
+ATHENA_SCHEMA  = os.environ.get("ATHENA_SCHEMA", "customer360")
 
 # ---------------------------------------------------------------------------
 # Palette & style constants
@@ -71,27 +81,48 @@ CUSTOM_CSS = """
 
 @st.cache_data(ttl=300)
 def load_data(plan_filter: tuple, region_filter: tuple) -> dict:
-    """Load all mart tables from DuckDB, optionally filtered."""
-    con = duckdb.connect(str(DB_PATH), read_only=True)
-
+    """Load all mart tables from DuckDB (default) or Athena (ATHENA_MODE=true)."""
     plan_clause   = _in_clause("plan_type",   plan_filter)
     region_clause = _in_clause("region",      region_filter)
     where_360     = _where(plan_clause, region_clause)
+
+    ltv_plan  = _in_clause("plan_type", plan_filter)
+    ltv_where = f"WHERE {ltv_plan}" if ltv_plan else ""
+    bill_plan  = _in_clause("plan_type", plan_filter)
+    bill_where = f"WHERE {bill_plan}" if bill_plan else ""
+
+    if ATHENA_MODE:
+        from pyathena import connect
+        con = connect(
+            s3_staging_dir=ATHENA_STAGING,
+            region_name=ATHENA_REGION,
+            schema_name=ATHENA_SCHEMA,
+        )
+        c360 = pd.read_sql(
+            f"SELECT * FROM {ATHENA_SCHEMA}.mart_customer_360 {where_360}",
+            con,
+        )
+        cohort = pd.read_sql(
+            f"SELECT * FROM {ATHENA_SCHEMA}.mart_ltv_cohort {ltv_where} ORDER BY cohort_month",
+            con,
+        )
+        billing = pd.read_sql(
+            f"SELECT * FROM {ATHENA_SCHEMA}.billing_transactions {bill_where}",
+            con,
+        )
+        con.close()
+        return {"c360": c360, "cohort": cohort, "billing": billing}
+
+    con = duckdb.connect(str(DB_PATH), read_only=True)
 
     c360 = con.execute(
         f"SELECT * FROM main_marts.mart_customer_360 {where_360}"
     ).df()
 
-    # LTV cohort: filter by plan if needed
-    ltv_plan  = _in_clause("plan_type", plan_filter)
-    ltv_where = f"WHERE {ltv_plan}" if ltv_plan else ""
     cohort = con.execute(
         f"SELECT * FROM main_marts.mart_ltv_cohort {ltv_where} ORDER BY cohort_month"
     ).df()
 
-    # Billing from raw transactions (plan filter)
-    bill_plan  = _in_clause("plan_type", plan_filter)
-    bill_where = f"WHERE {bill_plan}" if bill_plan else ""
     billing = con.execute(
         f"SELECT * FROM raw.billing_transactions {bill_where}"
     ).df()
@@ -1379,10 +1410,14 @@ def main():
         )
 
         st.divider()
-        st.caption("Data: `warehouse/customer360.duckdb`")
-        if DB_PATH.exists():
-            size_mb = DB_PATH.stat().st_size / 1_048_576
-            st.caption(f"DB size: {size_mb:.1f} MB")
+        if ATHENA_MODE:
+            st.caption(f"Data: Athena ({ATHENA_REGION} · {ATHENA_SCHEMA})")
+            st.caption(f"Staging: `{ATHENA_STAGING}`")
+        else:
+            st.caption("Data: `warehouse/customer360.duckdb`")
+            if DB_PATH.exists():
+                size_mb = DB_PATH.stat().st_size / 1_048_576
+                st.caption(f"DB size: {size_mb:.1f} MB")
         st.caption("Refresh: every 5 min (cached)")
 
     # ---- Load data ---------------------------------------------------------

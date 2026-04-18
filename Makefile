@@ -4,9 +4,10 @@ PIP          := $(PROJECT_ROOT)/.venv/bin/pip
 DBT          := $(PROJECT_ROOT)/.venv/bin/dbt
 DBT_DIR      := $(PROJECT_ROOT)/dbt_project
 
-.PHONY: all setup airflow-setup generate load dbt-run dbt-test dbt-docs \
+.PHONY: all setup airflow-setup generate generate-and-upload load dbt-run dbt-test dbt-docs \
         ml ml-train ml-score dashboard \
         aws-setup s3-upload s3-upload-all s3-dry-run dbt-redshift dbt-athena \
+        athena-setup dbt-prod ml-cloud dashboard-cloud cloud-run \
         clean
 
 # ---------------------------------------------------------------------------
@@ -95,6 +96,40 @@ dbt-redshift:
 
 dbt-athena:
 	cd $(DBT_DIR) && $(DBT) run --target athena --profiles-dir .
+
+# ---------------------------------------------------------------------------
+# AWS cloud pipeline — Athena as the warehouse (free tier: S3 + Glue + Athena)
+# ---------------------------------------------------------------------------
+# Required env vars for the cloud pipeline:
+#   S3_BUCKET            (default: customer360-krishna-datalake — used by upload_to_s3.py)
+#   AWS_DEFAULT_REGION   (default: ap-south-1)
+# Optional:
+#   ATHENA_DATABASE      (default: customer360)
+#   ATHENA_S3_STAGING_DIR (default: s3://<bucket>/dbt-staging/)
+
+# Generate data locally, then push Parquet files to S3 raw zone.
+generate-and-upload: generate s3-upload
+
+# Create the Glue database + external tables pointing at s3://.../raw/
+athena-setup:
+	$(PYTHON) deploy/setup_athena.py
+
+# Run dbt against Athena using the prod target
+dbt-prod:
+	cd $(DBT_DIR) && PROJECT_ROOT=$(PROJECT_ROOT) $(DBT) run --target prod --profiles-dir .
+
+# ML training + scoring reading features from Athena (ATHENA_MODE=true)
+ml-cloud:
+	ATHENA_MODE=true $(PYTHON) ml/train_churn_model.py
+	ATHENA_MODE=true $(PYTHON) ml/score_churn.py
+
+# Streamlit dashboard reading from Athena
+dashboard-cloud:
+	ATHENA_MODE=true PROJECT_ROOT=$(PROJECT_ROOT) $(PROJECT_ROOT)/.venv/bin/streamlit run dashboard/app.py
+
+# End-to-end cloud pipeline:
+#   generate data → upload to S3 → Athena catalog setup → dbt (Athena) → ML → dashboard
+cloud-run: generate-and-upload athena-setup dbt-prod ml-cloud dashboard-cloud
 
 # ---------------------------------------------------------------------------
 # Cleanup

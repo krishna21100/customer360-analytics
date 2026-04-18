@@ -19,6 +19,9 @@ import joblib
 import duckdb
 import numpy as np
 import pandas as pd
+
+# Cloud mode: read features from Athena instead of DuckDB when ATHENA_MODE=true
+ATHENA_MODE = os.environ.get("ATHENA_MODE", "").lower() in ("1", "true", "yes")
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -89,11 +92,36 @@ PLOT_STYLE = {
 # ---------------------------------------------------------------------------
 
 def load_features(con) -> pd.DataFrame:
-    """Load all churn feature columns from mart_customer_churn_features in DuckDB."""
+    """Load all churn feature columns from mart_customer_churn_features.
+
+    In DuckDB mode, `con` is a DuckDB connection and the table is
+    `main_marts.mart_customer_churn_features`. In Athena mode, `con` is a
+    PyAthena connection and the table is `customer360.mart_customer_churn_features`.
+    """
     cols = ", ".join(NUMERIC_FEATURES + CATEGORICAL_FEATURES + [TARGET, "customer_id"])
+    if ATHENA_MODE:
+        schema = os.environ.get("ATHENA_SCHEMA", "customer360")
+        sql = f"SELECT {cols} FROM {schema}.mart_customer_churn_features"
+        return pd.read_sql(sql, con)
     return con.execute(
         f"SELECT {cols} FROM main_marts.mart_customer_churn_features"
     ).df()
+
+
+def open_warehouse():
+    """Return a connection to DuckDB or Athena, depending on ATHENA_MODE."""
+    if ATHENA_MODE:
+        from pyathena import connect  # imported lazily — only needed in cloud mode
+        region      = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
+        staging_dir = os.environ.get(
+            "ATHENA_S3_STAGING_DIR",
+            "s3://customer360-krishna-datalake/athena-results/",
+        )
+        schema      = os.environ.get("ATHENA_SCHEMA", "customer360")
+        print(f"Connecting to Athena (region={region}, schema={schema})")
+        return connect(s3_staging_dir=staging_dir, region_name=region, schema_name=schema)
+    print(f"Connecting to DuckDB at: {DB_PATH}")
+    return duckdb.connect(DB_PATH, read_only=True)
 
 
 def engineer_features(df: pd.DataFrame):
@@ -250,8 +278,7 @@ def main():
     """Train XGBoost churn model, evaluate on a stratified hold-out set, and save all artefacts."""
     os.makedirs(MODEL_DIR, exist_ok=True)
 
-    print(f"Connecting to DuckDB at: {DB_PATH}")
-    con = duckdb.connect(DB_PATH, read_only=True)
+    con = open_warehouse()
 
     print("Loading features from mart_customer_churn_features...")
     df  = load_features(con)

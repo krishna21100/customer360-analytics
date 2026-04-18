@@ -12,6 +12,9 @@ import duckdb
 import joblib
 import pandas as pd
 
+# Cloud mode: read features from Athena when ATHENA_MODE=true
+ATHENA_MODE = os.environ.get("ATHENA_MODE", "").lower() in ("1", "true", "yes")
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_ROOT = os.path.dirname(SCRIPT_DIR)
 
@@ -44,15 +47,62 @@ CATEGORICAL_FEATURES = ["plan_type", "region"]
 
 
 def load_features(con):
-    """Load feature columns and metadata from mart_customer_churn_features for batch scoring."""
+    """Load feature columns and metadata from mart_customer_churn_features for batch scoring.
+
+    Reads from Athena when ATHENA_MODE=true, otherwise from DuckDB.
+    """
     cols = ", ".join(
         ["customer_id", "customer_sk"] +
         NUMERIC_FEATURES + CATEGORICAL_FEATURES +
         ["churn_label"]
     )
+    if ATHENA_MODE:
+        schema = os.environ.get("ATHENA_SCHEMA", "customer360")
+        sql = f"SELECT {cols} FROM {schema}.mart_customer_churn_features"
+        return pd.read_sql(sql, con)
     return con.execute(
         f"SELECT {cols} FROM main_marts.mart_customer_churn_features"
     ).df()
+
+
+def open_warehouse():
+    """Return a DuckDB or Athena connection for reading/writing churn scores."""
+    if ATHENA_MODE:
+        from pyathena import connect  # cloud-only dep
+        region      = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
+        staging_dir = os.environ.get(
+            "ATHENA_S3_STAGING_DIR",
+            "s3://customer360-krishna-datalake/athena-results/",
+        )
+        schema      = os.environ.get("ATHENA_SCHEMA", "customer360")
+        print(f"Connecting to Athena (region={region}, schema={schema})")
+        return connect(s3_staging_dir=staging_dir, region_name=region, schema_name=schema)
+    print(f"Connecting to DuckDB at: {DB_PATH}")
+    return duckdb.connect(DB_PATH)
+
+
+def write_scores_to_s3(scores_df: pd.DataFrame) -> None:
+    """In Athena mode, upload scores Parquet to S3 so they are queryable.
+
+    Key layout:
+        s3://<bucket>/marts/churn_scores/churn_scores_YYYYMMDD.parquet
+
+    We do NOT auto-create the external table here; re-run deploy/setup_athena.py
+    (with a churn_scores entry) or query via Athena CTAS if you need that.
+    """
+    try:
+        import boto3
+    except ImportError:
+        print("WARNING: boto3 not installed; skipping S3 upload of scores")
+        return
+
+    bucket = os.environ.get("S3_BUCKET", "customer360-krishna-datalake")
+    region = os.environ.get("AWS_DEFAULT_REGION", "ap-south-1")
+    key    = f"marts/churn_scores/churn_scores_{TODAY}.parquet"
+
+    s3 = boto3.client("s3", region_name=region)
+    s3.upload_file(Filename=OUTPUT_PARQUET, Bucket=bucket, Key=key)
+    print(f"  Uploaded scores to s3://{bucket}/{key}")
 
 
 def engineer_features(df, trained_feature_names):
@@ -103,8 +153,7 @@ def main():
           f"Medium [{thresholds['low']:.3f}, {thresholds['high']:.3f}), "
           f"High >= {thresholds['high']:.3f}")
 
-    print(f"Connecting to DuckDB at: {DB_PATH}")
-    con = duckdb.connect(DB_PATH)
+    con = open_warehouse()
 
     print("Loading features for scoring...")
     df = load_features(con)
@@ -131,11 +180,16 @@ def main():
         "source_system": "ml_churn_model",
     })
 
-    con.execute("CREATE SCHEMA IF NOT EXISTS marts")
-    con.execute("DROP TABLE IF EXISTS marts.churn_scores")
-    con.execute("CREATE TABLE marts.churn_scores AS SELECT * FROM scores_df")
-    count = con.execute("SELECT COUNT(*) FROM marts.churn_scores").fetchone()[0]
-    print(f"  Written {count} rows to marts.churn_scores in DuckDB")
+    if ATHENA_MODE:
+        # Athena is read-only for external tables; persist scores to S3 Parquet
+        # and let downstream consumers query via Athena externally.
+        print("  ATHENA_MODE: skipping DuckDB write — scores will be pushed to S3")
+    else:
+        con.execute("CREATE SCHEMA IF NOT EXISTS marts")
+        con.execute("DROP TABLE IF EXISTS marts.churn_scores")
+        con.execute("CREATE TABLE marts.churn_scores AS SELECT * FROM scores_df")
+        count = con.execute("SELECT COUNT(*) FROM marts.churn_scores").fetchone()[0]
+        print(f"  Written {count} rows to marts.churn_scores in DuckDB")
 
     risk_counts = scores_df["risk_bucket"].value_counts()
     print("\nRisk Bucket Distribution:")
@@ -146,6 +200,10 @@ def main():
 
     scores_df.to_parquet(OUTPUT_PARQUET, index=False)
     print(f"\nScores saved to: {OUTPUT_PARQUET}")
+
+    if ATHENA_MODE:
+        write_scores_to_s3(scores_df)
+
     con.close()
 
 

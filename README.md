@@ -13,31 +13,58 @@ Customer churn is one of the largest controllable cost drivers for subscription 
 
 ## Architecture Overview
 
+Two interchangeable execution paths — same dbt SQL, different warehouse adapter:
+
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                          DATA SOURCES                           │
-│  PostgreSQL CDC (Debezium)  │  HubSpot CRM API  │  App Events  │
-└────────────┬────────────────┴────────┬───────────┴──────┬───────┘
-             │                         │                   │
-             ▼                         ▼                   ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                       PARQUET DATA LAKE                         │
-│  data_lake/raw/postgres_cdc/   data_lake/raw/crm/               │
-│  data_lake/raw/billing/        data_lake/raw/events/            │
-└──────────────────────────────┬──────────────────────────────────┘
-                               │  loaders/load_to_duckdb.py
-                               ▼
-┌─────────────────────────────────────────────────────────────────┐
-│                    DUCKDB WAREHOUSE  (40 MB)                     │
-│  raw schema  ──►  staging (views)  ──►  intermediate (views)   │
-│                   ──►  core (tables)  ──►  marts (tables)       │
-└───────────────┬─────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                         DATA SOURCES (simulated)                        │
+│  PostgreSQL CDC   │   HubSpot CRM API   │   Billing CSV   │  App Events │
+└────────┬───────────────┬────────────────────┬────────────────┬──────────┘
+         │               │                    │                │
+         ▼               ▼                    ▼                ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                       PARQUET DATA LAKE                                 │
+│  data_lake/raw/postgres_cdc/   data_lake/raw/crm/                       │
+│  data_lake/raw/billing/        data_lake/raw/events/                    │
+│   (6 Parquet files · ~23 MB)                                            │
+└───────────┬────────────────────────────────────┬────────────────────────┘
+            │                                    │  deploy/upload_to_s3.py
+            │                                    ▼
+            │               ┌──────────────────────────────────────┐
+            │               │   S3 DATA LAKE (AWS free tier)       │
+            │               │   s3://customer360-krishna-datalake/ │
+            │               │     raw/postgres_cdc/                │
+            │               │     raw/crm/                         │
+            │               │     raw/billing/                     │
+            │               │     raw/events/                      │
+            │               └──────────────┬───────────────────────┘
+            │  loaders/                    │
+            │  load_to_duckdb.py           │  deploy/setup_athena.py
+            │                              │  (Glue DB + external tables)
+            ▼                              ▼
+┌──────────────────────────┐   ┌────────────────────────────────────┐
+│  DUCKDB WAREHOUSE (LOCAL)│   │  AMAZON ATHENA + GLUE DATA CATALOG │
+│  warehouse/*.duckdb      │   │  customer360 db · 4 external tables│
+│  40 MB, single-file      │   │  queries S3 Parquet directly       │
+└───────────┬──────────────┘   └──────────────┬─────────────────────┘
+            │                                 │
+            └──────────────┬──────────────────┘
+                           ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  dbt TRANSFORMATIONS — 14 models in 4 layers                            │
+│  staging (views) → intermediate (views) → core (tables) → marts (tables)│
+│  Local:  dbt run (target=dev, DuckDB)                                   │
+│  Cloud:  dbt run --target prod   (dbt-athena-community adapter)         │
+└───────────────┬─────────────────────────────────────────────────────────┘
                 │                              │
-       ┌────────▼────────┐           ┌─────────▼─────────┐
-       │   ML PIPELINE   │           │   STREAMLIT DASH   │
-       │  XGBoost train  │           │  5-page analytics  │
-       │  Batch scoring  │           │  + sidebar filters │
-       └────────┬────────┘           └───────────────────┘
+       ┌────────▼─────────┐         ┌──────────▼───────────┐
+       │   ML PIPELINE    │         │   STREAMLIT DASH     │
+       │  XGBoost + SHAP  │         │  7 pages · Plotly    │
+       │  Batch scoring   │         │  + NL query assistant│
+       │  (DuckDB or      │         │  (DuckDB or          │
+       │   Athena via     │         │   PyAthena via       │
+       │   ATHENA_MODE)   │         │   ATHENA_MODE)       │
+       └────────┬─────────┘         └──────────────────────┘
                 │
        ┌────────▼────────┐
        │  ORCHESTRATION  │
@@ -50,17 +77,21 @@ Customer churn is one of the largest controllable cost drivers for subscription 
 
 ## Tech Stack
 
-| Layer           | Technology                              | Version    |
-|-----------------|-----------------------------------------|------------|
-| Warehouse       | DuckDB                                  | 0.10+      |
-| Transformations | dbt-core + dbt-duckdb                   | 1.7.x      |
-| Orchestration   | Apache Airflow                          | 2.10.2     |
-| ML Model        | XGBoost                                 | 2.x        |
-| ML Utilities    | scikit-learn, SHAP, joblib              | latest     |
-| Dashboard       | Streamlit + Plotly                      | latest     |
-| Data Generation | Faker + Pandas + PyArrow (Parquet)      | latest     |
-| Language        | Python                                  | 3.12       |
-| File Format     | Apache Parquet                          | —          |
+| Layer               | Technology                                              | Version    |
+|---------------------|---------------------------------------------------------|------------|
+| Warehouse (local)   | DuckDB                                                  | 0.10+      |
+| Warehouse (cloud)   | Amazon Athena (free 5 GB/month scan)                    | —          |
+| Object store (cloud)| Amazon S3 (free tier)                                   | —          |
+| Catalog (cloud)     | AWS Glue Data Catalog (free tier)                       | —          |
+| Transformations     | dbt-core + dbt-duckdb + dbt-athena-community            | 1.7.x      |
+| Cloud clients       | boto3, PyAthena                                         | latest     |
+| Orchestration       | Apache Airflow                                          | 2.10.2     |
+| ML Model            | XGBoost                                                 | 2.x        |
+| ML Utilities        | scikit-learn, SHAP, joblib                              | latest     |
+| Dashboard           | Streamlit + Plotly                                      | latest     |
+| Data Generation     | Faker + Pandas + PyArrow (Parquet)                      | latest     |
+| Language            | Python                                                  | 3.12       |
+| File Format         | Apache Parquet                                          | —          |
 
 ---
 
@@ -171,10 +202,39 @@ mkdir -p warehouse data_lake/output ml/models
 
 ### Run the Full Pipeline
 
+**Local (DuckDB):**
+
 ```bash
 make all
 # Runs: generate → load → dbt-run → dbt-test → ml-train → ml-score
 ```
+
+**Cloud (S3 + Athena + Glue — AWS free tier only):**
+
+```bash
+export S3_BUCKET=customer360-krishna-datalake
+export AWS_DEFAULT_REGION=ap-south-1
+make aws-setup        # installs boto3, pyathena, dbt-athena-community
+make cloud-run
+# Runs: generate → upload to S3 → Glue catalog setup
+#       → dbt run --target prod (Athena) → ML (ATHENA_MODE) → dashboard (ATHENA_MODE)
+```
+
+The cloud pipeline exercises exactly the same 14 dbt SQL models as the local pipeline — only the warehouse adapter changes. Athena queries the S3 Parquet files directly via Glue Data Catalog, so there is no warehouse-loading step.
+
+### AWS Cloud Pipeline — What Gets Deployed
+
+| Component                | Service                        | Notes                                                                         |
+|--------------------------|--------------------------------|-------------------------------------------------------------------------------|
+| Raw data lake            | Amazon S3                      | `s3://customer360-krishna-datalake/raw/<source>/` — 6 Parquet files, ~23 MB  |
+| Query-result staging     | Amazon S3                      | `s3://.../athena-results/` and `s3://.../dbt-staging/`                        |
+| Schema catalog           | AWS Glue Data Catalog          | Database `customer360` with 4 external tables over the raw zone               |
+| Warehouse compute        | Amazon Athena                  | Serverless SQL over S3 Parquet (free 5 GB scan/month)                         |
+| Transformations          | dbt-athena-community           | `profiles.yml` target `prod` — writes Parquet mart tables back to S3         |
+| ML scoring               | PyAthena + boto3               | `ATHENA_MODE=true python ml/train_churn_model.py && python ml/score_churn.py` |
+| Dashboard (cloud)        | Streamlit + PyAthena           | `ATHENA_MODE=true streamlit run dashboard/app.py`                             |
+
+Provisioning script: [`deploy/setup_athena.py`](deploy/setup_athena.py) — creates the Glue database, ensures the Athena results prefix, and runs `CREATE EXTERNAL TABLE IF NOT EXISTS` DDL for all four sources. Re-runnable and idempotent (`--drop-first` recreates tables).
 
 ### Individual Steps
 
@@ -185,6 +245,16 @@ make dbt-run       # dbt: staging → intermediate → core → marts
 make dbt-test      # 66 data quality tests
 make ml-train      # Train XGBoost; saves model + 4 evaluation plots
 make ml-score      # Batch-score all 500 customers; writes to DuckDB + Parquet
+```
+
+Cloud-only step targets:
+
+```bash
+make s3-upload            # Upload data_lake/raw/*.parquet → s3://<bucket>/raw/
+make athena-setup         # Create Glue db + 4 external tables (boto3 + Athena DDL)
+make dbt-prod             # dbt run --target prod   (Athena adapter)
+make ml-cloud             # ATHENA_MODE=true for both ml/train and ml/score
+make dashboard-cloud      # ATHENA_MODE=true streamlit run dashboard/app.py
 ```
 
 ### dbt Docs
@@ -210,12 +280,14 @@ streamlit run dashboard/app.py
 # Opens at http://localhost:8501
 ```
 
-Pages available:
+Pages available (7 total):
 - **Overview** — customer counts, avg LTV, churn probability distribution
 - **Churn Risk** — risk bucket bar chart, top-15 high-risk customer table
 - **Feature Importance** — SHAP top-10 plot
 - **LTV Cohort** — line chart of avg LTV by signup-month cohort
 - **Billing Health** — revenue by plan, transaction status, monthly trend, heatmap
+- **📈 Trend Analysis** — OLS trendlines with R² annotations on 4 key metrics
+- **🔍 AI Query Assistant** — natural-language → SQL, 17 query patterns
 
 All pages respond to **Plan Type** and **Region** sidebar filters.
 
