@@ -5,12 +5,12 @@ Run:  streamlit run dashboard/app.py
       (from project root, with .venv activated)
 """
 
-import io
 import os
 import pathlib
 import re
 
 import duckdb
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
@@ -115,9 +115,33 @@ def load_data(plan_filter: tuple, region_filter: tuple) -> dict:
 
     con = duckdb.connect(str(DB_PATH), read_only=True)
 
-    c360 = con.execute(
-        f"SELECT * FROM main_marts.mart_customer_360 {where_360}"
-    ).df()
+    # mart_customer_360 is built by dbt BEFORE ML scoring runs, so its
+    # churn_probability / risk_bucket columns are NULL / 'Unknown'. Left-join
+    # with marts.churn_scores (written by ml/score_churn.py) so downstream
+    # pages always see real ML scores when they are available.
+    has_ml_scores = bool(
+        con.execute(
+            "SELECT COUNT(*) FROM information_schema.tables "
+            "WHERE table_schema = 'marts' AND table_name = 'churn_scores'"
+        ).fetchone()[0]
+    )
+
+    if has_ml_scores:
+        c360 = con.execute(
+            f"""
+            SELECT
+                c.* EXCLUDE (churn_probability, risk_bucket),
+                COALESCE(s.churn_probability, c.churn_probability) AS churn_probability,
+                COALESCE(s.risk_bucket,      c.risk_bucket)       AS risk_bucket
+            FROM main_marts.mart_customer_360 c
+            LEFT JOIN marts.churn_scores s USING (customer_id)
+            {where_360}
+            """
+        ).df()
+    else:
+        c360 = con.execute(
+            f"SELECT * FROM main_marts.mart_customer_360 {where_360}"
+        ).df()
 
     cohort = con.execute(
         f"SELECT * FROM main_marts.mart_ltv_cohort {ltv_where} ORDER BY cohort_month"
@@ -144,20 +168,8 @@ def _where(*clauses) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Export helper — download Plotly chart as PNG
+# Export helpers — CSV only (kaleido/PNG export removed to avoid runtime errors)
 # ---------------------------------------------------------------------------
-
-def export_chart_button(fig, filename: str, key: str):
-    """Render a download button that exports a Plotly figure as PNG."""
-    buf = fig.to_image(format="png", width=1200, height=600, scale=2)
-    st.download_button(
-        "⬇ Download chart as PNG",
-        data=buf,
-        file_name=filename,
-        mime="image/png",
-        key=key,
-    )
-
 
 def export_dataframe_button(df: pd.DataFrame, filename: str, key: str):
     """Render a download button that exports a DataFrame as CSV."""
@@ -171,19 +183,90 @@ def export_dataframe_button(df: pd.DataFrame, filename: str, key: str):
 
 
 def export_report_section(figs: list, tables: list, page_name: str):
-    """Render export buttons for all charts and tables on a page."""
+    """Render CSV download buttons for every chart's underlying data plus any
+    standalone tables on the page. PNG export has been removed.
+
+    `figs` — list of (fig, name) tuples; each fig must have a `_export_df`
+             attribute set to the dataframe used to build it, OR a name that
+             matches a table. If `_export_df` is absent the fig is skipped.
+    `tables` — list of (dataframe, name) tuples exported as CSV.
+    """
+    # Collect everything that can be exported as CSV
+    csv_items: list[tuple[pd.DataFrame, str]] = []
+    for fig, name in figs:
+        df = getattr(fig, "_export_df", None)
+        if df is not None:
+            csv_items.append((df, name))
+    csv_items.extend(tables)
+
+    if not csv_items:
+        return
+
     st.divider()
     st.subheader("📥 Export Report")
-    cols = st.columns(len(figs) + len(tables))
-    idx = 0
-    for i, (fig, name) in enumerate(figs):
+    cols = st.columns(len(csv_items))
+    for idx, (df, name) in enumerate(csv_items):
         with cols[idx]:
-            export_chart_button(fig, f"{page_name}_{name}.png", key=f"exp_{page_name}_{name}")
-        idx += 1
-    for i, (df, name) in enumerate(tables):
-        with cols[idx]:
-            export_dataframe_button(df, f"{page_name}_{name}.csv", key=f"exp_{page_name}_{name}_csv")
-        idx += 1
+            export_dataframe_button(
+                df,
+                f"{page_name}_{name}.csv",
+                key=f"exp_{page_name}_{name}_csv",
+            )
+
+
+def _attach_df(fig, df: pd.DataFrame):
+    """Attach the source dataframe to a Plotly figure for CSV export."""
+    try:
+        fig._export_df = df
+    except Exception:
+        pass
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Trendline helper — linear regression via numpy (replaces plotly OLS)
+# ---------------------------------------------------------------------------
+
+def _add_linear_trendline(fig, x_values, y_values, line_color: str = "#ef4444"):
+    """Fit a simple linear regression with numpy.polyfit and overlay it.
+
+    Returns the R² as a float (0.0 when degenerate). Does not require statsmodels
+    or plotly.express.trendline_functions (both of which break on some installs).
+    """
+    y = np.asarray(pd.Series(y_values).astype(float).values)
+    # Convert x to a float array — handles datetimes via .astype("int64")
+    x_ser = pd.Series(x_values)
+    if np.issubdtype(x_ser.dtype, np.datetime64):
+        x_num = x_ser.astype("int64").to_numpy().astype(float)
+    else:
+        x_num = x_ser.astype(float).to_numpy()
+
+    mask = ~(np.isnan(x_num) | np.isnan(y))
+    x_num, y = x_num[mask], y[mask]
+    x_plot = x_ser[mask].to_numpy()
+
+    if len(x_num) < 2:
+        return 0.0
+
+    slope, intercept = np.polyfit(x_num, y, 1)
+    y_fit = slope * x_num + intercept
+
+    ss_res = float(np.sum((y - y_fit) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2 = 1 - ss_res / ss_tot if ss_tot > 0 else 0.0
+
+    fig.add_trace(
+        go.Scatter(
+            x=x_plot,
+            y=y_fit,
+            mode="lines",
+            name="Linear fit",
+            line=dict(color=line_color, dash="dash", width=2),
+            hoverinfo="skip",
+            showlegend=False,
+        )
+    )
+    return r2
 
 
 # ---------------------------------------------------------------------------
@@ -197,22 +280,32 @@ def page_overview(data: dict):
     st.header("Overview")
     st.caption("High-level health of the customer base after applying sidebar filters.")
 
+    # Safely coerce numeric columns: NaN/None → 0 for aggregation and guard
+    # against empty dataframes so the KPI cards never render blank.
     total       = len(c360)
-    churned     = int(c360["is_churned"].sum())
-    active      = total - churned
-    avg_ltv     = c360["lifetime_value"].mean()
-    avg_churn_p = c360["churn_probability"].mean()
+    if total == 0:
+        st.warning("No customers match the current filters.")
+        return
+
+    churned      = int(pd.Series(c360["is_churned"]).fillna(False).astype(bool).sum())
+    active       = total - churned
+    avg_ltv      = float(pd.to_numeric(c360["lifetime_value"], errors="coerce").fillna(0).mean())
+    churn_probs  = pd.to_numeric(c360["churn_probability"], errors="coerce")
+    avg_churn_p  = float(churn_probs.dropna().mean()) if churn_probs.notna().any() else float("nan")
+    failed_rate  = float(pd.to_numeric(c360["failed_payment_rate"], errors="coerce").fillna(0).mean())
+
+    def _pct(x: float) -> str:
+        return "—" if x != x else f"{x:.1%}"  # NaN-safe
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Total Customers",     f"{total:,}")
     c2.metric("Active",              f"{active:,}",   delta=f"{active/total:.0%} of total")
     c3.metric("Churned",             f"{churned:,}",  delta=f"{churned/total:.0%} of total", delta_color="inverse")
-    c4.metric("Avg Churn Probability", f"{avg_churn_p:.1%}")
+    c4.metric("Avg Churn Probability", _pct(avg_churn_p))
 
     c5, c6 = st.columns(2)
     c5.metric("Avg Lifetime Value",  f"${avg_ltv:,.2f}")
-    failed_rate = c360["failed_payment_rate"].mean()
-    c6.metric("Avg Failed Payment Rate", f"{failed_rate:.1%}")
+    c6.metric("Avg Failed Payment Rate", _pct(failed_rate))
 
     st.divider()
 
@@ -235,7 +328,7 @@ def page_overview(data: dict):
         )
         fig.update_traces(textposition="outside")
         fig.update_layout(showlegend=False, margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         report_figs.append((fig, "customers_by_plan"))
 
     with col_b:
@@ -249,7 +342,7 @@ def page_overview(data: dict):
         )
         fig2.update_traces(textposition="inside", textinfo="percent+label")
         fig2.update_layout(showlegend=False, margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
         report_figs.append((fig2, "customers_by_region"))
 
     st.subheader("Churn Probability Distribution")
@@ -259,7 +352,7 @@ def page_overview(data: dict):
         labels={"churn_probability": "Churn Probability"},
     )
     fig3.update_layout(bargap=0.05, margin=dict(t=20, b=10), **CHART_LAYOUT)
-    st.plotly_chart(fig3, use_container_width=True)
+    st.plotly_chart(fig3, width="stretch")
     report_figs.append((fig3, "churn_distribution"))
 
     export_report_section(report_figs, [], "overview")
@@ -297,7 +390,7 @@ def page_churn_risk(data: dict):
         )
         fig.update_traces(textposition="outside")
         fig.update_layout(showlegend=False, margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         report_figs.append((fig, "risk_distribution"))
 
         total = len(c360)
@@ -321,7 +414,7 @@ def page_churn_risk(data: dict):
             points="outliers",
         )
         fig2.update_layout(showlegend=False, margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
         report_figs.append((fig2, "churn_by_plan"))
 
     st.divider()
@@ -349,7 +442,7 @@ def page_churn_risk(data: dict):
     ]
     high_risk.index = range(1, len(high_risk) + 1)
 
-    st.dataframe(high_risk, use_container_width=True, height=450)
+    st.dataframe(high_risk, width="stretch", height=450)
 
     export_report_section(report_figs, [(hr_export, "high_risk_customers")], "churn_risk")
 
@@ -365,7 +458,7 @@ def page_feature_importance():
 
     if FI_IMG_PATH.exists():
         img = Image.open(FI_IMG_PATH)
-        st.image(img, use_container_width=True)
+        st.image(img, width="stretch")
 
         with open(FI_IMG_PATH, "rb") as f:
             st.download_button(
@@ -432,7 +525,7 @@ def page_ltv_cohort(data: dict):
         title="Avg LTV by Signup Month Cohort",
     )
     fig.update_layout(xaxis_tickangle=-45, legend_title_text="Plan", margin=dict(t=40, b=60), **CHART_LAYOUT)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width="stretch")
 
     st.divider()
     report_figs = [(fig, "ltv_by_cohort")]
@@ -452,7 +545,7 @@ def page_ltv_cohort(data: dict):
             labels={"cohort_label": "Signup Cohort", "cohort_size": "New Customers"},
         )
         fig2.update_layout(xaxis_tickangle=-45, margin=dict(t=20, b=60), **CHART_LAYOUT)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
         report_figs.append((fig2, "cohort_size"))
 
     with col2:
@@ -472,7 +565,7 @@ def page_ltv_cohort(data: dict):
         )
         fig3.update_traces(textposition="outside")
         fig3.update_layout(yaxis_tickformat=".0%", xaxis_tickangle=-45, margin=dict(t=20, b=60), **CHART_LAYOUT)
-        st.plotly_chart(fig3, use_container_width=True)
+        st.plotly_chart(fig3, width="stretch")
         report_figs.append((fig3, "churn_by_cohort"))
 
     st.divider()
@@ -482,7 +575,7 @@ def page_ltv_cohort(data: dict):
     tbl.columns = ["Cohort", "Plan", "Size", "Avg LTV ($)", "Churned", "Active"]
     tbl["Avg LTV ($)"] = tbl["Avg LTV ($)"].round(0).astype(int)
     tbl = tbl.sort_values(["Cohort", "Plan"]).reset_index(drop=True)
-    st.dataframe(tbl, use_container_width=True, height=350)
+    st.dataframe(tbl, width="stretch", height=350)
 
     export_report_section(report_figs, [(tbl, "cohort_table")], "ltv_cohort")
 
@@ -534,7 +627,7 @@ def page_billing_health(data: dict):
         )
         fig.update_traces(textposition="outside")
         fig.update_layout(showlegend=False, yaxis_tickprefix="$", margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
         report_figs.append((fig, "revenue_by_plan"))
 
     with col2:
@@ -554,7 +647,7 @@ def page_billing_health(data: dict):
         )
         fig2.update_traces(textposition="inside", textinfo="percent+label")
         fig2.update_layout(showlegend=True, margin=dict(t=20, b=10), **CHART_LAYOUT)
-        st.plotly_chart(fig2, use_container_width=True)
+        st.plotly_chart(fig2, width="stretch")
         report_figs.append((fig2, "txn_status"))
 
     st.subheader("Monthly Revenue Trend")
@@ -573,7 +666,7 @@ def page_billing_health(data: dict):
         labels={"month": "Month", "amount": "Revenue ($)", "plan_type": "Plan"},
     )
     fig3.update_layout(yaxis_tickprefix="$", margin=dict(t=20, b=10), **CHART_LAYOUT)
-    st.plotly_chart(fig3, use_container_width=True)
+    st.plotly_chart(fig3, width="stretch")
     report_figs.append((fig3, "monthly_revenue"))
 
     st.divider()
@@ -591,7 +684,7 @@ def page_billing_health(data: dict):
         labels={"plan_type": "Plan", "region": "Region", "avg_failed_rate": "Avg Failed Rate"},
     )
     fig4.update_layout(margin=dict(t=20, b=10), **CHART_LAYOUT)
-    st.plotly_chart(fig4, use_container_width=True)
+    st.plotly_chart(fig4, width="stretch")
     report_figs.append((fig4, "failed_heatmap"))
 
     export_report_section(report_figs, [], "billing_health")
@@ -601,18 +694,31 @@ def page_billing_health(data: dict):
 # Page: Trend Analysis  (NEW)
 # ---------------------------------------------------------------------------
 
+def _annotate_r2(fig, r2: float, color: str = "#ef4444", size: int = 13) -> None:
+    """Add an R² annotation in the top-left of the plot area."""
+    fig.add_annotation(
+        text=f"R² = {r2:.3f}",
+        xref="paper", yref="paper",
+        x=0.02, y=0.95, showarrow=False,
+        font=dict(size=size, color=color),
+        bgcolor="rgba(255,255,255,0.8)",
+    )
+
+
 def page_trend_analysis(data: dict):
-    """Render the Trend Analysis page with OLS trendlines on all time-series charts."""
+    """Render the Trend Analysis page with numpy.polyfit trendlines on all
+    time-series charts. Replaces the old plotly-OLS/statsmodels dependency."""
     c360    = data["c360"]
     billing = data["billing"]
 
     st.header("📈 Trend Analysis")
     st.caption(
-        "Time-series trends with OLS regression trendlines. "
+        "Time-series trends with a linear-regression overlay (numpy polyfit). "
         "Use these to identify directional changes in key business metrics."
     )
 
     report_figs = []
+    tables      = []
 
     # -- 1. Monthly Revenue Trend with Trendline --------------------------------
     st.subheader("Monthly Revenue Trend")
@@ -624,35 +730,22 @@ def page_trend_analysis(data: dict):
         .sum()
         .sort_values("month")
     )
-    monthly_rev["month_num"] = range(len(monthly_rev))
 
-    fig1 = px.scatter(
+    fig1 = px.line(
         monthly_rev, x="month", y="amount",
-        trendline="ols",
+        markers=True,
         labels={"month": "Month", "amount": "Revenue ($)"},
         color_discrete_sequence=["#2563eb"],
     )
-    fig1.data[0].update(mode="lines+markers", marker=dict(size=8))
-    fig1.data[1].update(line=dict(dash="dash", width=2, color="#ef4444"))
+    fig1.update_traces(line=dict(width=2), marker=dict(size=8))
+    r2_1 = _add_linear_trendline(fig1, monthly_rev["month"], monthly_rev["amount"], "#ef4444")
+    _annotate_r2(fig1, r2_1, color="#ef4444", size=13)
     fig1.update_layout(
-        yaxis_tickprefix="$",
-        margin=dict(t=30, b=10),
-        showlegend=False,
-        **CHART_LAYOUT,
+        yaxis_tickprefix="$", margin=dict(t=30, b=10),
+        showlegend=False, **CHART_LAYOUT,
     )
-    # Add annotation for the trend
-    from plotly.express.trendline_functions import OLS as _ols_info
-    results = px.get_trendline_results(fig1)
-    if not results.empty:
-        r2 = results.iloc[0]["px_fit_results"].rsquared
-        fig1.add_annotation(
-            text=f"R² = {r2:.3f}", xref="paper", yref="paper",
-            x=0.02, y=0.95, showarrow=False,
-            font=dict(size=13, color="#ef4444"),
-            bgcolor="rgba(255,255,255,0.8)",
-        )
-    st.plotly_chart(fig1, use_container_width=True)
-    report_figs.append((fig1, "revenue_trend"))
+    st.plotly_chart(fig1, width="stretch")
+    tables.append((monthly_rev, "revenue_trend"))
 
     st.divider()
 
@@ -669,26 +762,20 @@ def page_trend_analysis(data: dict):
             .rename(columns={"customer_id": "new_customers"})
             .sort_values("signup_month")
         )
-        fig2 = px.scatter(
+        fig2 = px.line(
             signups, x="signup_month", y="new_customers",
-            trendline="ols",
+            markers=True,
             labels={"signup_month": "Month", "new_customers": "New Signups"},
             color_discrete_sequence=["#22c55e"],
         )
-        fig2.data[0].update(mode="lines+markers", marker=dict(size=8))
-        fig2.data[1].update(line=dict(dash="dash", width=2, color="#ef4444"))
-        results2 = px.get_trendline_results(fig2)
-        if not results2.empty:
-            r2 = results2.iloc[0]["px_fit_results"].rsquared
-            fig2.add_annotation(
-                text=f"R² = {r2:.3f}", xref="paper", yref="paper",
-                x=0.02, y=0.95, showarrow=False,
-                font=dict(size=12, color="#ef4444"),
-                bgcolor="rgba(255,255,255,0.8)",
-            )
+        fig2.update_traces(line=dict(width=2), marker=dict(size=8))
+        r2_2 = _add_linear_trendline(
+            fig2, signups["signup_month"], signups["new_customers"], "#ef4444",
+        )
+        _annotate_r2(fig2, r2_2, color="#ef4444", size=12)
         fig2.update_layout(margin=dict(t=30, b=10), showlegend=False, **CHART_LAYOUT)
-        st.plotly_chart(fig2, use_container_width=True)
-        report_figs.append((fig2, "signup_trend"))
+        st.plotly_chart(fig2, width="stretch")
+        tables.append((signups, "signup_trend"))
 
     # -- 3. Churn Rate Trend by Month ------------------------------------------
     with col2:
@@ -700,67 +787,55 @@ def page_trend_analysis(data: dict):
         )
         churn_monthly["churn_rate"] = churn_monthly["churned"] / churn_monthly["total"]
 
-        fig3 = px.scatter(
+        fig3 = px.line(
             churn_monthly, x="signup_month", y="churn_rate",
-            trendline="ols",
+            markers=True,
             labels={"signup_month": "Month", "churn_rate": "Churn Rate"},
             color_discrete_sequence=["#f59e0b"],
         )
-        fig3.data[0].update(mode="lines+markers", marker=dict(size=8))
-        fig3.data[1].update(line=dict(dash="dash", width=2, color="#ef4444"))
-        results3 = px.get_trendline_results(fig3)
-        if not results3.empty:
-            r2 = results3.iloc[0]["px_fit_results"].rsquared
-            fig3.add_annotation(
-                text=f"R² = {r2:.3f}", xref="paper", yref="paper",
-                x=0.02, y=0.95, showarrow=False,
-                font=dict(size=12, color="#ef4444"),
-                bgcolor="rgba(255,255,255,0.8)",
-            )
+        fig3.update_traces(line=dict(width=2), marker=dict(size=8))
+        r2_3 = _add_linear_trendline(
+            fig3, churn_monthly["signup_month"], churn_monthly["churn_rate"], "#ef4444",
+        )
+        _annotate_r2(fig3, r2_3, color="#ef4444", size=12)
         fig3.update_layout(
             yaxis_tickformat=".0%", margin=dict(t=30, b=10),
             showlegend=False, **CHART_LAYOUT,
         )
-        st.plotly_chart(fig3, use_container_width=True)
-        report_figs.append((fig3, "churn_rate_trend"))
+        st.plotly_chart(fig3, width="stretch")
+        tables.append((churn_monthly, "churn_rate_trend"))
 
     st.divider()
 
     # -- 4. Failed Payment Rate Trend ------------------------------------------
     st.subheader("Failed Payment Rate Trend")
-    billing_ts["month"] = pd.to_datetime(billing_ts["created_at"]).dt.to_period("M").dt.to_timestamp()
     fail_monthly = (
         billing_ts.groupby("month", as_index=False)
-        .agg(total=("transaction_id", "count"), failed=("status", lambda s: (s == "failed").sum()))
+        .agg(total=("transaction_id", "count"),
+             failed=("status", lambda s: (s == "failed").sum()))
         .sort_values("month")
     )
     fail_monthly["fail_rate"] = fail_monthly["failed"] / fail_monthly["total"]
 
-    fig4 = px.scatter(
+    fig4 = px.line(
         fail_monthly, x="month", y="fail_rate",
-        trendline="ols",
+        markers=True,
         labels={"month": "Month", "fail_rate": "Failed Payment Rate"},
         color_discrete_sequence=["#ef4444"],
     )
-    fig4.data[0].update(mode="lines+markers", marker=dict(size=8))
-    fig4.data[1].update(line=dict(dash="dash", width=2, color="#6366f1"))
-    results4 = px.get_trendline_results(fig4)
-    if not results4.empty:
-        r2 = results4.iloc[0]["px_fit_results"].rsquared
-        fig4.add_annotation(
-            text=f"R² = {r2:.3f}", xref="paper", yref="paper",
-            x=0.02, y=0.95, showarrow=False,
-            font=dict(size=13, color="#6366f1"),
-            bgcolor="rgba(255,255,255,0.8)",
-        )
+    fig4.update_traces(line=dict(width=2), marker=dict(size=8))
+    r2_4 = _add_linear_trendline(
+        fig4, fail_monthly["month"], fail_monthly["fail_rate"], "#6366f1",
+    )
+    _annotate_r2(fig4, r2_4, color="#6366f1", size=13)
     fig4.update_layout(
         yaxis_tickformat=".1%", margin=dict(t=30, b=10),
         showlegend=False, **CHART_LAYOUT,
     )
-    st.plotly_chart(fig4, use_container_width=True)
-    report_figs.append((fig4, "failed_payment_trend"))
+    st.plotly_chart(fig4, width="stretch")
+    tables.append((fail_monthly, "failed_payment_trend"))
 
-    export_report_section(report_figs, [], "trend_analysis")
+    export_report_section(report_figs, tables, "trend_analysis")
 
 
 # ---------------------------------------------------------------------------
@@ -897,27 +972,65 @@ COLUMN_ALIASES = {
     "churn probability": "churn_probability",
     "churn prob": "churn_probability",
     "churn score": "churn_probability",
+    "churn rate probability": "churn_probability",
+    "churn risk": "churn_probability",
+    "churn rate": "churn_probability",
+    "risk score": "churn_probability",
+    "risk probability": "churn_probability",
+    "probability": "churn_probability",
     "churn": "churn_probability",
     "ltv": "lifetime_value",
     "lifetime value": "lifetime_value",
+    "lifetime_value": "lifetime_value",
     "revenue": "lifetime_value",
+    "value": "lifetime_value",
     "failed payments": "failed_payments",
+    "failed payment": "failed_payments",
     "failed payment rate": "failed_payment_rate",
     "fail rate": "failed_payment_rate",
     "days inactive": "days_since_last_activity",
     "days since last activity": "days_since_last_activity",
     "inactivity": "days_since_last_activity",
+    "last activity": "days_since_last_activity",
     "logins": "login_count_last_30d",
     "login count": "login_count_last_30d",
+    "login count last 30d": "login_count_last_30d",
     "feature use": "feature_use_last_30d",
+    "feature usage": "feature_use_last_30d",
     "transactions": "total_transactions",
     "total transactions": "total_transactions",
     "avg transaction": "avg_transaction_amount",
     "avg transaction amount": "avg_transaction_amount",
+    "average transaction": "avg_transaction_amount",
     "account age": "account_age_days",
+    "account age days": "account_age_days",
+    "tenure": "account_age_days",
     "support tickets": "total_support_tickets",
     "tickets": "total_support_tickets",
+    "sessions": "total_sessions",
+    "total sessions": "total_sessions",
+    "events": "total_events",
+    "total events": "total_events",
 }
+
+# Ordered list of known-valid metric columns. _resolve_col falls back
+# to substring matching against these when no alias matches, so queries
+# like "churn rate probability" still resolve to churn_probability.
+_KNOWN_METRIC_COLS = [
+    "churn_probability",
+    "lifetime_value",
+    "failed_payment_rate",
+    "failed_payments",
+    "days_since_last_activity",
+    "login_count_last_30d",
+    "feature_use_last_30d",
+    "avg_transaction_amount",
+    "total_transactions",
+    "total_sessions",
+    "total_events",
+    "account_age_days",
+    "total_support_tickets",
+]
 
 DIMENSION_ALIASES = {
     "plan": "plan_type",
@@ -932,12 +1045,47 @@ DIMENSION_ALIASES = {
 
 
 def _resolve_col(text: str) -> str:
-    """Map natural language to a column name."""
+    """Map natural language to a column name.
+
+    Resolution order:
+      1. Exact alias match in COLUMN_ALIASES.
+      2. Direct snake_case match against _KNOWN_METRIC_COLS.
+      3. Keyword fallback — if the text contains 'churn' or 'risk',
+         assume churn_probability; if it contains 'revenue'/'ltv'/'value',
+         assume lifetime_value; etc. This makes the Smart Query Assistant
+         tolerate phrasings like 'churn rate probability' or 'revenue ltv'
+         that don't appear verbatim in COLUMN_ALIASES.
+      4. Last resort: snake_case the raw input (may not be a real column).
+    """
     text = text.strip().lower()
     if text in COLUMN_ALIASES:
         return COLUMN_ALIASES[text]
-    # Try direct column name
     clean = text.replace(" ", "_")
+    if clean in _KNOWN_METRIC_COLS:
+        return clean
+    # Keyword fallbacks
+    if "churn" in text or "risk" in text or "probability" in text:
+        return "churn_probability"
+    if "ltv" in text or "lifetime" in text or "revenue" in text:
+        return "lifetime_value"
+    if "fail" in text and "rate" in text:
+        return "failed_payment_rate"
+    if "fail" in text:
+        return "failed_payments"
+    if "inactiv" in text or "last activity" in text:
+        return "days_since_last_activity"
+    if "login" in text:
+        return "login_count_last_30d"
+    if "feature" in text:
+        return "feature_use_last_30d"
+    if "ticket" in text:
+        return "total_support_tickets"
+    if "session" in text:
+        return "total_sessions"
+    if "transaction" in text:
+        return "total_transactions"
+    if "age" in text or "tenure" in text:
+        return "account_age_days"
     return clean
 
 
@@ -1238,12 +1386,17 @@ def _render_chart(df, chart_type, x_col, y_col, title):
     elif chart_type == "scatter":
         fig = px.scatter(
             df, x=x_col, y=y_col,
-            trendline="ols",
             title=title,
             color_discrete_sequence=["#2563eb"],
             labels={x_col: _nice_name(x_col), y_col: _nice_name(y_col)},
             opacity=0.6,
         )
+        # Add numpy-polyfit trendline (replaces plotly OLS which requires statsmodels)
+        try:
+            r2 = _add_linear_trendline(fig, df[x_col], df[y_col], "#ef4444")
+            _annotate_r2(fig, r2, color="#ef4444", size=12)
+        except Exception:
+            pass
         fig.update_layout(margin=dict(t=50, b=20), **CHART_LAYOUT)
 
     elif chart_type == "table":
@@ -1335,23 +1488,18 @@ def page_query_assistant(data: dict):
         val = df["count"].iloc[0]
         st.metric(title, f"{val:,}")
     elif chart_type == "table":
-        st.dataframe(df, use_container_width=True, height=min(400, 40 + 35 * len(df)))
+        st.dataframe(df, width="stretch", height=min(400, 40 + 35 * len(df)))
         export_dataframe_button(df, f"query_result.csv", key="exp_query_table")
     else:
         fig = _render_chart(df, chart_type, x_col, y_col, title)
         if fig:
-            st.plotly_chart(fig, use_container_width=True)
-
-            col_a, col_b = st.columns(2)
-            with col_a:
-                export_chart_button(fig, "query_chart.png", key="exp_query_chart")
-            with col_b:
-                export_dataframe_button(df, "query_data.csv", key="exp_query_data")
+            st.plotly_chart(fig, width="stretch")
+            export_dataframe_button(df, "query_data.csv", key="exp_query_data")
 
     # -- Always show data table below chart ------------------------------------
     if chart_type not in ("table", "metric"):
         with st.expander("📊 View raw data", expanded=False):
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(df, width="stretch")
 
 
 # ---------------------------------------------------------------------------
